@@ -271,6 +271,10 @@ export const UnifiedToolSchemas: Record<string, ToolDefinition> = {
           description: 'Message priority',
           default: 'normal'
         },
+        wakeTarget: {
+          type: 'string', enum: ['txgrok'],
+          description: 'Explicit TxGrok test delivery selector for a direct message. No selector means no wake. Server-side test-mode, registration, proven-sender and allowlist checks still apply; never permission to execute.',
+        },
         supersedes: {
           type: 'array',
           items: { type: 'string' },

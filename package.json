@@ -38,6 +38,7 @@
     "mcp:start": "node dist/unified-neural-mcp-server.js",
     "test": "vitest",
     "test:run": "vitest run",
+    "test:wake-outbox": "vitest run --config vitest.wake.config.ts",
     "test:migrations": "node --test src/migrations/*.node-test.mjs",
     "migrate:private-message-residue": "node dist/migrations/007-private-message-residue.mjs",
     "adjudicate:private-message-residue": "node dist/migrations/private-message-residue-adjudication.mjs",
