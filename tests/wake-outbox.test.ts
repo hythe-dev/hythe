@@ -9,7 +9,7 @@ import { NeuralMCPServer } from '../src/unified-neural-mcp-server.js';
 import { MemoryManager } from '../src/unified-server/memory/index.js';
 import { DEFAULT_REQUEST_CONTEXT, type RequestContext } from '../src/middleware/auth/types.js';
 import { WakeOutbox, WakeWorker, signWakeBody, verifyTestWake, validateWakeConfig,
-  wakeConfigFromEnvironment, WAKE_RETRY_MS, type WakeConfig } from '../src/wake-outbox.js';
+  wakeConfigFromEnvironment, WAKE_RETRY_MS, type WakeConfig, type WakePointer } from '../src/wake-outbox.js';
 
 const SECRET = 'disposable-test-fixture-only-not-a-live-key';
 const CONTENT = 'PRIVATE_MAIL_CANARY never belongs in a ring';
@@ -27,6 +27,10 @@ let seen: string[] = [];
 let bodies: Buffer[] = [];
 let codes: number[] = [];
 let loseAck = false;
+let acknowledgments: Array<(p: WakePointer) => string> = [];
+let contentTypes: string[] = [];
+let chunkAck = false;
+let holdAck = false;
 const ledger = new Database(join(directory, 'receiver-ledger.db'));
 ledger.exec('CREATE TABLE receipts (message_id TEXT PRIMARY KEY)');
 const managers: MemoryManager[] = [];
@@ -66,11 +70,18 @@ beforeAll(async () => {
         const p = verifyTestWake(raw, String(req.headers['x-hub-signature-256'] || ''),
           String(req.headers['idempotency-key'] || ''), SECRET);
         bodies.push(raw);
-        const code = codes.shift() ?? 204;
+        const code = codes.shift() ?? 200;
         if (code < 200 || code >= 300) { res.writeHead(code).end('UNTRUSTED_RESPONSE_CANARY'); return; }
-        if (ledger.prepare('INSERT OR IGNORE INTO receipts VALUES (?)').run(p.messageId).changes) seen.push(p.messageId);
+        const inserted = ledger.prepare('INSERT OR IGNORE INTO receipts VALUES (?)').run(p.messageId).changes;
+        if (inserted) seen.push(p.messageId);
         if (loseAck) { loseAck = false; req.socket.destroy(); return; }
-        res.writeHead(code).end(); // No bot adapter or real wake exists in this receiver.
+        const body = acknowledgments.shift()?.(p) ?? JSON.stringify({
+          status: inserted ? 'delivered' : 'duplicate', delivered: true, idempotencyKey: p.idempotencyKey,
+        });
+        res.writeHead(code, { 'Content-Type': contentTypes.shift() ?? 'application/json' });
+        if (holdAck) res.write(body.slice(0, 5));
+        else if (chunkAck) { res.write(body.slice(0, 5)); setImmediate(() => res.end(body.slice(5))); }
+        else res.end(body); // No bot adapter or real wake exists in this receiver.
       } catch { res.writeHead(401).end(); }
     });
   });
@@ -80,7 +91,7 @@ beforeAll(async () => {
 afterEach(async () => {
   for (const w of workers.splice(0)) await w.stop();
   for (const m of managers.splice(0)) await m.close();
-  seen = []; bodies = []; codes = []; loseAck = false;
+  seen = []; bodies = []; codes = []; loseAck = false; acknowledgments = []; contentTypes = []; chunkAck = false; holdAck = false;
   ledger.prepare('DELETE FROM receipts').run();
 });
 afterAll(async () => {
@@ -169,6 +180,57 @@ describe('atomic pointer-only test outbox', () => {
 });
 
 describe('signed at-least-once delivery and receiver idempotency', () => {
+  it.each([
+    ['pending', (p: WakePointer) => JSON.stringify({ status: 'pending', idempotencyKey: p.idempotencyKey })],
+    ['unproven duplicate', (p: WakePointer) => JSON.stringify({ status: 'duplicate', idempotencyKey: p.idempotencyKey })],
+    ['undelivered duplicate', (p: WakePointer) => JSON.stringify({ status: 'duplicate', delivered: false, idempotencyKey: p.idempotencyKey })],
+    ['wrong key', () => JSON.stringify({ status: 'delivered', idempotencyKey: 'wrong' })],
+    ['malformed JSON', () => '{'], ['empty response', () => ''], ['oversized response', () => 'X'.repeat(2049)],
+  ])('does not mark a 200 %s receipt delivered; retries safely against the durable ledger', async (_, body) => {
+    const m = manager(); const id = await send(m); const w = worker(m); const now = Date.now() + 10;
+    acknowledgments = [body];
+    await w.runOnce(now);
+    expect(rows(m)[0]).toMatchObject({ status: 'pending', attempts: 1, last_error: 'ack_invalid', delivered_at: null });
+    await w.runOnce(now + 1001);
+    expect(rows(m)[0]).toMatchObject({ status: 'delivered', attempts: 2 });
+    expect(seen).toEqual([id]); expect(bodies[0].equals(bodies[1])).toBe(true);
+  });
+  it('requires JSON content type and HTTP 200 for a success receipt', async () => {
+    const m = manager(); await send(m); const w = worker(m); const now = Date.now() + 10;
+    contentTypes = ['text/plain'];
+    await w.runOnce(now); expect(rows(m)[0].last_error).toBe('ack_invalid');
+    codes = [202];
+    await w.runOnce(now + 1001); expect(rows(m)[0].status).toBe('pending');
+    await w.runOnce(now + 6002); expect(rows(m)[0].status).toBe('delivered');
+    expect(seen).toHaveLength(1);
+  });
+  it('reads a complete receipt across response chunks', async () => {
+    const m = manager(); await send(m); chunkAck = true;
+    await worker(m).runOnce(Date.now() + 10); expect(rows(m)[0].status).toBe('delivered');
+  });
+  it('times out an incomplete success body and safely retries a delivered duplicate', async () => {
+    const m = manager(); const id = await send(m); const w = worker(m); const now = Date.now() + 10;
+    holdAck = true;
+    await w.runOnce(now); expect(rows(m)[0]).toMatchObject({ status: 'pending', last_error: 'transport' });
+    holdAck = false;
+    await w.runOnce(now + 3000); expect(rows(m)[0].status).toBe('delivered'); expect(seen).toEqual([id]);
+  });
+  it('exhausts invalid success receipts after five attempts without losing mail', async () => {
+    const m = manager(); await send(m); const w = worker(m);
+    acknowledgments = Array.from({ length: 5 }, () => () => '{}');
+    let now = Date.now() + 10;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await w.runOnce(now); now += (WAKE_RETRY_MS[attempt] || 1) + 1;
+    }
+    expect(rows(m)[0]).toMatchObject({ status: 'dead', attempts: 5, last_error: 'ack_invalid', delivered_at: null });
+    expect(m.getDb().prepare('SELECT count(*) AS c FROM ai_messages').get()).toEqual({ c: 1 });
+  });
+  it('keeps a failed receiver wake pending after 502 and delivers it on retry', async () => {
+    const m = manager(); const id = await send(m); const w = worker(m); const now = Date.now() + 10;
+    codes = [502, 200];
+    await w.runOnce(now); expect(rows(m)[0].status).toBe('pending'); expect(seen).toEqual([]);
+    await w.runOnce(now + 1001); expect(rows(m)[0].status).toBe('delivered'); expect(seen).toEqual([id]);
+  });
   it('retries a lost acknowledgment with identical raw bytes; receiver effect happens once', async () => {
     const m = manager(); const id = await send(m); const w = worker(m); loseAck = true;
     const now = Date.now() + 10;

@@ -204,8 +204,11 @@ export class WakeOutbox {
     } catch { /* terminal policy/payload failure */ }
     if (pointer) {
       try {
-        const code = await postTestWake(row.endpoint, Buffer.from(row.payload, 'utf8'), this.config.secret, pointer.idempotencyKey);
-        if (code >= 200 && code < 300) { status = 'delivered'; error = null; }
+        const { code, acknowledged } = await postTestWake(row.endpoint, Buffer.from(row.payload, 'utf8'), this.config.secret, pointer.idempotencyKey);
+        if (acknowledged) { status = 'delivered'; error = null; }
+        else if (code >= 200 && code < 300) {
+          status = row.attempts < 5 ? 'pending' : 'dead'; error = 'ack_invalid';
+        }
         else {
           const retry = code === 408 || code === 429 || code >= 500;
           status = retry && row.attempts < 5 ? 'pending' : 'dead';
@@ -223,8 +226,8 @@ export class WakeOutbox {
   }
 }
 
-/** No redirects, DNS, URL credentials, response logging, or unbounded response buffering. */
-async function postTestWake(endpoint: string, raw: Buffer, secret: string, key: string): Promise<number> {
+/** A success code alone cannot prove a wake happened. Read only a bounded, keyed JSON receipt. */
+async function postTestWake(endpoint: string, raw: Buffer, secret: string, key: string): Promise<{ code: number; acknowledged: boolean }> {
   const url = testEndpoint(endpoint);
   return new Promise((resolve, reject) => {
     const req = request(url, { method: 'POST', headers: {
@@ -232,8 +235,27 @@ async function postTestWake(endpoint: string, raw: Buffer, secret: string, key: 
       'Idempotency-Key': key, 'X-Hub-Signature-256': signWakeBody(raw, secret),
     } }, res => {
       const code = res.statusCode || 0;
-      res.destroy(); // Do not consume or log an untrusted response body.
-      resolve(code);
+      const invalid = () => { resolve({ code, acknowledged: false }); res.destroy(); };
+      if (code !== 200 || res.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+        invalid(); return;
+      }
+      const chunks: Buffer[] = [];
+      let size = 0;
+      res.on('data', (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > 2048) { invalid(); return; }
+        chunks.push(chunk);
+      });
+      res.once('error', reject);
+      res.once('aborted', () => reject(new Error('Wake receipt incomplete')));
+      res.once('end', () => {
+        try {
+          const receipt = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          const acknowledged = receipt?.idempotencyKey === key &&
+            (receipt.status === 'delivered' || (receipt.status === 'duplicate' && receipt.delivered === true));
+          resolve({ code, acknowledged });
+        } catch { resolve({ code, acknowledged: false }); }
+      });
     });
     req.once('error', reject);
     const timeout = setTimeout(() => req.destroy(new Error('Wake timeout')), 2000);

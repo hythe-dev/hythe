@@ -62,9 +62,23 @@ HTTP POST headers:
 Authenticate raw bytes before parsing; compare signatures in constant time.
 Then reject extra/malformed fields, a mismatched key, a timestamp over 15 minutes
 old, or a timestamp more than 60 seconds in the future. The receiver must commit
-a unique message-ID receipt before simulated dispatch/acknowledgment. A valid
-duplicate gets a 2xx response with no second simulated effect. `mode: "test"`
+a unique message-ID claim before simulated dispatch, and persist the delivered
+result before acknowledging success. `mode: "test"`
 must never invoke an agent adapter.
+
+The sender accepts only HTTP 200 with `Content-Type: application/json` and a
+complete JSON receipt of at most 2048 bytes, matching the request's
+`idempotencyKey`. Success is either `status: "delivered"` or
+`status: "duplicate", delivered: true`; duplicate success is allowed only when
+the receiver's durable winning row is already delivered. Missing, malformed,
+oversized, incorrect-key or unproven success receipts remain retryable under
+the same bounded attempt limit; they never mark the outbox delivered.
+
+While the winning claim is pending, return HTTP 503 (`wake_in_progress`). A
+failed receiver call returns HTTP 502 (`receiver_unavailable`); the next request
+may atomically reclaim that failed claim, subject to the same cap and loop
+guard. The receiver's outbound fake-call timeout is 1500 ms, below the sender's
+2000 ms total deadline. A failed or pending claim is never a successful duplicate.
 
 Delivery is at least once. A lost acknowledgment or expired worker lease can
 cause a duplicate HTTP request; the receiver's durable ledger provides one
@@ -82,7 +96,8 @@ no wake-table writes and creates no worker timer.
 There are at most five attempts, with retry delays of 1, 5, 30, and 120 seconds,
 a 2-second total HTTP timeout, and a 15-minute expiration. Transport errors and
 HTTP 408/429/5xx retry; other non-2xx statuses become terminal. Redirects are not
-followed. Responses are not buffered or logged. Expired/exhausted jobs become
+followed. Success receipts are buffered up to 2048 bytes and are never logged;
+non-success bodies are discarded. Expired/exhausted jobs become
 `dead`; committed mail is never removed by the worker. Active registration and
 the endpoint pin are rechecked before dispatch.
 
