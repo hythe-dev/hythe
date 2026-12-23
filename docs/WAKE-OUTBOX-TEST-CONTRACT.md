@@ -9,7 +9,10 @@ The contract was sent to `grok`, tagged `[for: Platform]`, before implementation
 in message `913deb3c-24a8-4357-ae76-05b8562d0a3e`. Independent reviewer lane:
 `claude-hythe`. Platform accepted the v1 shape in
 `0bd89348-29f2-4a36-ac74-eacd24e6df5e`; its request for an explicit target
-allowlist is included. End-to-end interoperability review is still open.
+allowlist is included. Round 4's extension is agreed in Platform message
+`93f2f109-248c-4218-82dd-0d8860e91eb6`, with receiver readiness in
+`3048e3c7-78c6-4c9e-ad2d-f705378fcf5b`. The new sender head still needs
+independent re-review and the expanded isolated joint run.
 
 ## Explicit bot selection
 
@@ -60,7 +63,7 @@ HTTP POST headers:
   HMAC-SHA256 of the **exact raw UTF-8 body bytes**, using the local test secret
 
 Authenticate raw bytes before parsing; compare signatures in constant time.
-Then reject extra/malformed fields, a mismatched key, a timestamp over 15 minutes
+Then reject extra/malformed fields, a mismatched key, a timestamp over **two hours**
 old, or a timestamp more than 60 seconds in the future. The receiver must commit
 a unique message-ID claim before simulated dispatch, and persist the delivered
 result before acknowledging success. `mode: "test"`
@@ -77,12 +80,18 @@ the same bounded attempt limit; they never mark the outbox delivered.
 While the winning claim is pending, return HTTP 503 (`wake_in_progress`). A
 failed receiver call returns HTTP 502 (`receiver_unavailable`); the next request
 may atomically reclaim that failed claim, subject to the same cap and loop
-guard. The receiver's outbound fake-call timeout is 1500 ms, below the sender's
+guard. The receiver's outbound fake-call timeout is **1000 ms**, below the sender's
 2000 ms total deadline. A failed or pending claim is never a successful duplicate.
 
+Receipts are **unsigned JSON**, acceptable only for this numeric-loopback test.
+A signed receipt or an authenticated channel is a separate go-live gate; a
+matching key alone does not authenticate a production receipt.
+
 Delivery is at least once. A lost acknowledgment or expired worker lease can
-cause a duplicate HTTP request; the receiver's durable ledger provides one
-effect. Neither a successful HTTP response nor this queue changes
+cause a duplicate HTTP request. The test receiver deduplicates delivered rows;
+this is not an exactly-once guarantee across downstream lost-ACK/crash windows.
+Actual downstream idempotency remains a live gate. Neither a successful HTTP
+response nor this queue changes
 `clientsNotified`, `delivered_at`, or mailbox read state.
 
 ## Delivery and failure behavior
@@ -93,13 +102,51 @@ Startup recovers pending rows from the outbox. Each attempt claims a fenced,
 30-second lease in an immediate SQLite transaction. The default/off mode makes
 no wake-table writes and creates no worker timer.
 
-There are at most five attempts, with retry delays of 1, 5, 30, and 120 seconds,
-a 2-second total HTTP timeout, and a 15-minute expiration. Transport errors and
-HTTP 408/429/5xx retry; other non-2xx statuses become terminal. Redirects are not
+There are at most five ordinary delivery attempts, with retry delays of 1, 5,
+30, and 120 seconds, a 2-second total HTTP timeout, and a **two-hour TEST-only
+expiration**. Transport errors and HTTP 408/5xx use this retry budget. HTTP 429
+uses a separate bounded deferral budget described below. Other non-2xx statuses
+become terminal. Redirects are not
 followed. Success receipts are buffered up to 2048 bytes and are never logged;
 non-success bodies are discarded. Expired/exhausted jobs become
-`dead`; committed mail is never removed by the worker. Active registration and
+`dead`; each newly dead row emits only the constant `[wake-outbox] wake_dead`
+diagnostic, with its bounded reason retained in `last_error`. No body, header,
+URL, identity, signing key or arbitrary error text is logged. Diagnostic failure
+does not break mail or row processing. Committed mail is never removed by the worker. Active registration and
 the endpoint pin are rechecked before dispatch.
+
+### Rate-limit contract (Round 4, TEST only)
+
+- Receiver 429 responses carry integer delta-seconds `Retry-After` plus JSON
+  `reason: hourly_rate_limit | loop_guard_paused` and `retryAfterSeconds`.
+  The header is the exact remaining cap/guard-window duration, not a fixed guess.
+- Sender retry eligibility is measured from receipt of the response, never
+  sooner than `max(60 seconds, Retry-After)`. Missing/malformed headers (including
+  HTTP-date values) fall back to 60 seconds; this contract uses delta-seconds only.
+  Non-success bodies are discarded, never trusted or logged.
+- A 429 does not consume the five ordinary attempts: `attempts` counts ordinary
+  attempts (including an abandoned lease); `rate_limit_deferrals` counts the
+  three permitted 429 deferrals. The fourth 429 makes the row dead with
+  `rate_limit_deferrals_exhausted`. Deferred rows remain pending with
+  `last_error=rate_limited`, and cannot be claimed before `next_attempt_at`.
+- A valid wait is never shortened. If it would reach/exceed the immutable
+  expiration, the row becomes dead with `rate_limit_retry_after_expiry`, without
+  another HTTP call. Huge integer headers cannot wrap into an early retry.
+- `sentAt`, exact stored payload bytes, message ID, key, and absolute expiration
+  remain unchanged across every retry/deferral. The new two-hour TTL applies
+  only to new TEST rows; upgrading an existing TEST queue adds the counter
+  without extending its old rows' expiry.
+- The receiver loop guard counts distinct message IDs of **accepted** rings.
+  Retries of the same key and rejected 429s do not add loop-guard entries.
+  The sender's wake is still explicit, TxGrok-only, credential-gated and loopback-only.
+- Pending rows wake at the earlier of retry eligibility or expiry. A currently
+  processing row waits for its lease, avoiding an expired-row timer spin.
+
+Receiver artifacts for the next joint run: inactive export SHA-256
+`88e34719e26e5a33624cc01f259adc1c737a35866ba6a9db13d242aa0e47c93d`,
+Postgres schema SHA-256
+`c9aa20d3c5b3a44ae09f66f2e1622dbbf1e22b598bbc7505e170492469f6c7b2`.
+No workflow activation is required or authorized.
 
 **Storage failure tradeoff:** optional enqueue runs in a nested savepoint. If
 that insert fails, the send retains its message and emits only the constant
@@ -169,6 +216,9 @@ Before any live proposal: Platform interoperability acceptance; independent revi
 Tomas's separate merge/deploy/activation approval; credential rollout; exact bot
 dispatch authorization; sender/recipient policy; daily/hourly/thread budgets;
 normal-info batching and follow-up rules; storage-failure alert/recovery policy;
-and snapshot/restore coordination with an active worker. None is waived by a
+snapshot/restore coordination with an active worker; and signed/authenticated
+receipts. Receiver pre-activation findings about outcome lock timeout,
+SECURITY DEFINER search path/TEMP privileges, and actual downstream deduplication
+remain open. None is waived by a
 passing local test. No production endpoint, n8n workflow, or agent adapter was
 created or activated here.

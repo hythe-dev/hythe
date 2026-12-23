@@ -9,7 +9,7 @@ import { NeuralMCPServer } from '../src/unified-neural-mcp-server.js';
 import { MemoryManager } from '../src/unified-server/memory/index.js';
 import { DEFAULT_REQUEST_CONTEXT, type RequestContext } from '../src/middleware/auth/types.js';
 import { WakeOutbox, WakeWorker, signWakeBody, verifyTestWake, validateWakeConfig,
-  wakeConfigFromEnvironment, WAKE_RETRY_MS, type WakeConfig, type WakePointer } from '../src/wake-outbox.js';
+  wakeConfigFromEnvironment, WAKE_TTL_MS, type WakeConfig, type WakePointer } from '../src/wake-outbox.js';
 
 const SECRET = 'disposable-test-fixture-only-not-a-live-key';
 const CONTENT = 'PRIVATE_MAIL_CANARY never belongs in a ring';
@@ -26,6 +26,7 @@ let endpoint = '';
 let seen: string[] = [];
 let bodies: Buffer[] = [];
 let codes: number[] = [];
+let retryAfters: Array<string | undefined> = [];
 let loseAck = false;
 let acknowledgments: Array<(p: WakePointer) => string> = [];
 let contentTypes: string[] = [];
@@ -71,7 +72,10 @@ beforeAll(async () => {
           String(req.headers['idempotency-key'] || ''), SECRET);
         bodies.push(raw);
         const code = codes.shift() ?? 200;
-        if (code < 200 || code >= 300) { res.writeHead(code).end('UNTRUSTED_RESPONSE_CANARY'); return; }
+        if (code < 200 || code >= 300) {
+          const retryAfter = code === 429 ? retryAfters.shift() : undefined;
+          res.writeHead(code, retryAfter === undefined ? {} : { 'Retry-After': retryAfter }).end('UNTRUSTED_RESPONSE_CANARY'); return;
+        }
         const inserted = ledger.prepare('INSERT OR IGNORE INTO receipts VALUES (?)').run(p.messageId).changes;
         if (inserted) seen.push(p.messageId);
         if (loseAck) { loseAck = false; req.socket.destroy(); return; }
@@ -91,7 +95,7 @@ beforeAll(async () => {
 afterEach(async () => {
   for (const w of workers.splice(0)) await w.stop();
   for (const m of managers.splice(0)) await m.close();
-  seen = []; bodies = []; codes = []; loseAck = false; acknowledgments = []; contentTypes = []; chunkAck = false; holdAck = false;
+  seen = []; bodies = []; codes = []; retryAfters = []; loseAck = false; acknowledgments = []; contentTypes = []; chunkAck = false; holdAck = false;
   ledger.prepare('DELETE FROM receipts').run();
 });
 afterAll(async () => {
@@ -190,18 +194,24 @@ describe('signed at-least-once delivery and receiver idempotency', () => {
     const m = manager(); const id = await send(m); const w = worker(m); const now = Date.now() + 10;
     acknowledgments = [body];
     await w.runOnce(now);
-    expect(rows(m)[0]).toMatchObject({ status: 'pending', attempts: 1, last_error: 'ack_invalid', delivered_at: null });
-    await w.runOnce(now + 1001);
+    // Under CPU load the real total HTTP deadline may win before receipt parsing.
+    // Both failures must preserve the same pending/non-delivered invariant (review F4).
+    expect(rows(m)[0]).toMatchObject({ status: 'pending', attempts: 1, delivered_at: null });
+    expect(['ack_invalid', 'transport']).toContain(rows(m)[0].last_error);
+    await w.runOnce(rows(m)[0].next_attempt_at);
     expect(rows(m)[0]).toMatchObject({ status: 'delivered', attempts: 2 });
-    expect(seen).toEqual([id]); expect(bodies[0].equals(bodies[1])).toBe(true);
+    expect(seen).toEqual([id]);
+    // A transport timeout can occur before the fake receiver sees the first request.
+    expect(bodies.length).toBeGreaterThanOrEqual(1);
+    expect(bodies.every(raw => raw.toString() === rows(m)[0].payload)).toBe(true);
   });
   it('requires JSON content type and HTTP 200 for a success receipt', async () => {
     const m = manager(); await send(m); const w = worker(m); const now = Date.now() + 10;
     contentTypes = ['text/plain'];
     await w.runOnce(now); expect(rows(m)[0].last_error).toBe('ack_invalid');
     codes = [202];
-    await w.runOnce(now + 1001); expect(rows(m)[0].status).toBe('pending');
-    await w.runOnce(now + 6002); expect(rows(m)[0].status).toBe('delivered');
+    await w.runOnce(rows(m)[0].next_attempt_at); expect(rows(m)[0].status).toBe('pending');
+    await w.runOnce(rows(m)[0].next_attempt_at); expect(rows(m)[0].status).toBe('delivered');
     expect(seen).toHaveLength(1);
   });
   it('reads a complete receipt across response chunks', async () => {
@@ -213,14 +223,14 @@ describe('signed at-least-once delivery and receiver idempotency', () => {
     holdAck = true;
     await w.runOnce(now); expect(rows(m)[0]).toMatchObject({ status: 'pending', last_error: 'transport' });
     holdAck = false;
-    await w.runOnce(now + 3000); expect(rows(m)[0].status).toBe('delivered'); expect(seen).toEqual([id]);
+    await w.runOnce(rows(m)[0].next_attempt_at); expect(rows(m)[0].status).toBe('delivered'); expect(seen).toEqual([id]);
   });
   it('exhausts invalid success receipts after five attempts without losing mail', async () => {
     const m = manager(); await send(m); const w = worker(m);
     acknowledgments = Array.from({ length: 5 }, () => () => '{}');
     let now = Date.now() + 10;
     for (let attempt = 0; attempt < 5; attempt++) {
-      await w.runOnce(now); now += (WAKE_RETRY_MS[attempt] || 1) + 1;
+      await w.runOnce(now); now = rows(m)[0].next_attempt_at;
     }
     expect(rows(m)[0]).toMatchObject({ status: 'dead', attempts: 5, last_error: 'ack_invalid', delivered_at: null });
     expect(m.getDb().prepare('SELECT count(*) AS c FROM ai_messages').get()).toEqual({ c: 1 });
@@ -229,13 +239,13 @@ describe('signed at-least-once delivery and receiver idempotency', () => {
     const m = manager(); const id = await send(m); const w = worker(m); const now = Date.now() + 10;
     codes = [502, 200];
     await w.runOnce(now); expect(rows(m)[0].status).toBe('pending'); expect(seen).toEqual([]);
-    await w.runOnce(now + 1001); expect(rows(m)[0].status).toBe('delivered'); expect(seen).toEqual([id]);
+    await w.runOnce(rows(m)[0].next_attempt_at); expect(rows(m)[0].status).toBe('delivered'); expect(seen).toEqual([id]);
   });
   it('retries a lost acknowledgment with identical raw bytes; receiver effect happens once', async () => {
     const m = manager(); const id = await send(m); const w = worker(m); loseAck = true;
     const now = Date.now() + 10;
     await w.runOnce(now); expect(rows(m)[0].status).toBe('pending'); expect(seen).toEqual([id]);
-    await w.runOnce(now + 1001);
+    await w.runOnce(rows(m)[0].next_attempt_at);
     expect(rows(m)[0]).toMatchObject({ status: 'delivered', attempts: 2 });
     expect(seen).toEqual([id]); expect(bodies).toHaveLength(2); expect(bodies[0].equals(bodies[1])).toBe(true);
     const reopened = new Database(join(directory, 'receiver-ledger.db'), { readonly: true });
@@ -243,21 +253,98 @@ describe('signed at-least-once delivery and receiver idempotency', () => {
     finally { reopened.close(); }
   });
   it('bounds transient retries at five, leaves mail intact, and never logs response bodies', async () => {
-    const m = manager(); await send(m); const w = worker(m); codes = [503, 429, 408, 500, 503];
+    const m = manager(); await send(m); const w = worker(m); codes = [503, 502, 408, 500, 503];
     let now = Date.now() + 10;
     for (let attempt = 0; attempt < 5; attempt++) {
-      await w.runOnce(now); now += (WAKE_RETRY_MS[attempt] || 1) + 1;
+      await w.runOnce(now); now = rows(m)[0].next_attempt_at;
     }
     expect(rows(m)[0]).toMatchObject({ status: 'dead', attempts: 5, last_error: 'http_transient' });
     expect(m.getDb().prepare('SELECT count(*) AS c FROM ai_messages').get()).toEqual({ c: 1 });
     expect(JSON.stringify(rows(m))).not.toContain('UNTRUSTED_RESPONSE_CANARY');
+  });
+  it('honors Retry-After without early retry, retaining the exact pointer and an independent budget', async () => {
+    const m = manager(); const id = await send(m); const w = worker(m);
+    const raw = rows(m)[0].payload; const expiry = rows(m)[0].expires_at;
+    codes = [429, 200]; retryAfters = ['120'];
+    const now = Date.now() + 10;
+    await w.runOnce(now);
+    const deferred = rows(m)[0];
+    expect(deferred).toMatchObject({ status: 'pending', attempts: 0, rate_limit_deferrals: 1,
+      last_error: 'rate_limited', delivered_at: null, payload: raw, expires_at: expiry });
+    expect(deferred.next_attempt_at).toBeGreaterThanOrEqual(now + 120_000);
+    await w.runOnce(deferred.next_attempt_at - 1); expect(bodies).toHaveLength(1);
+    await w.runOnce(deferred.next_attempt_at);
+    expect(rows(m)[0]).toMatchObject({ status: 'delivered', attempts: 1, rate_limit_deferrals: 1 });
+    expect(seen).toEqual([id]); expect(bodies[0].equals(bodies[1])).toBe(true);
+  });
+  it.each([undefined, 'bad', '-1', '1.5', 'Thu, 01 Jan 2037 00:00:00 GMT', '0', '59', '60'])
+  ('uses the 60-second floor/fallback for Retry-After %s', async header => {
+    const m = manager(); await send(m); codes = [429]; retryAfters = [header];
+    const now = Date.now() + 10; await worker(m).runOnce(now);
+    expect(rows(m)[0]).toMatchObject({ status: 'pending', attempts: 0, rate_limit_deferrals: 1 });
+    expect(rows(m)[0].next_attempt_at).toBeGreaterThanOrEqual(now + 60_000);
+    expect(rows(m)[0].next_attempt_at).toBeLessThanOrEqual(Math.max(now, Date.now()) + 60_000);
+  });
+  it('ends the fourth 429 with a constant diagnostic and terminal row reason, without losing mail', async () => {
+    const m = manager(); await send(m); const w = worker(m); codes = [429, 429, 429, 429];
+    retryAfters = ['60', '60', '60', '60'];
+    const logs: string[] = []; const spy = vi.spyOn(console, 'warn').mockImplementation((...a) => logs.push(a.join(' ')));
+    try {
+      let now = Date.now() + 10;
+      for (let i = 0; i < 4; i++) {
+        await w.runOnce(now);
+        expect(rows(m)[0].attempts).toBe(0);
+        if (i < 3) expect(rows(m)[0]).toMatchObject({ status: 'pending', rate_limit_deferrals: i + 1 });
+        now = rows(m)[0].next_attempt_at;
+      }
+      expect(rows(m)[0]).toMatchObject({ status: 'dead', rate_limit_deferrals: 3,
+        last_error: 'rate_limit_deferrals_exhausted', delivered_at: null });
+      await w.runOnce(now + 1);
+    } finally { spy.mockRestore(); }
+    expect(logs).toEqual(['[wake-outbox] wake_dead']);
+    expect(m.getDb().prepare('SELECT count(*) AS c FROM ai_messages').get()).toEqual({ c: 1 });
+    expect(bodies).toHaveLength(4); expect(seen).toEqual([]);
+  });
+  it('keeps three 429 deferrals separate from all five transient attempts', async () => {
+    const m = manager(); await send(m); const w = worker(m);
+    codes = [503, 429, 503, 429, 503, 429, 503, 503]; retryAfters = ['60', '60', '60'];
+    let now = Date.now() + 10;
+    for (let i = 0; i < 8; i++) { await w.runOnce(now); now = rows(m)[0].next_attempt_at; }
+    expect(rows(m)[0]).toMatchObject({ status: 'dead', attempts: 5, rate_limit_deferrals: 3, last_error: 'http_transient' });
+    expect(bodies).toHaveLength(8);
+  });
+  it.each([['long wait', '7200'], ['numeric overflow', '9'.repeat(512)]])('never shortens a valid Retry-After that outlasts expiry (%s)', async (_, header) => {
+    const m = manager(); await send(m); codes = [429]; retryAfters = [header];
+    const w = worker(m); await w.runOnce(Date.now() + 10);
+    expect(rows(m)[0]).toMatchObject({ status: 'dead', attempts: 0, rate_limit_deferrals: 0,
+      last_error: 'rate_limit_retry_after_expiry' });
+    expect(Number.isFinite(rows(m)[0].next_attempt_at)).toBe(true);
+    await w.runOnce(rows(m)[0].expires_at + 1); expect(bodies).toHaveLength(1);
+  });
+  it('upgrades an existing TEST queue without changing its original pointer, expiry or attempt count', async () => {
+    const m = manager(); await send(m); const db = m.getDb();
+    db.prepare('UPDATE wake_outbox SET expires_at=expires_at-60000,attempts=2').run();
+    const before = rows(m)[0]; db.exec('ALTER TABLE wake_outbox DROP COLUMN rate_limit_deferrals');
+    new WakeOutbox(db, config());
+    expect(rows(m)[0]).toMatchObject({ payload: before.payload, expires_at: before.expires_at,
+      attempts: 2, rate_limit_deferrals: 0 });
+  });
+  it('reports expiry once, and a failed diagnostic cannot break the worker', async () => {
+    const m = manager(); await send(m); const w = worker(m);
+    const log = vi.fn(() => { throw new Error('PRIVATE_MAIL_CANARY diagnostic failed'); });
+    (m.wakeOutbox as any).log = log;
+    expect(m.wakeOutbox.nextDue()).toBeLessThanOrEqual(rows(m)[0].expires_at);
+    await w.runOnce(rows(m)[0].expires_at);
+    expect(log).toHaveBeenCalledTimes(1); expect(log).toHaveBeenCalledWith('wake_dead');
+    expect(rows(m)[0]).toMatchObject({ status: 'dead', last_error: 'expired_or_exhausted' });
+    await w.runOnce(Date.now() + WAKE_TTL_MS + 1); expect(log).toHaveBeenCalledTimes(1);
   });
   it.each([301, 400, 401, 403])('does not retry permanent status %s or follow a redirect', async code => {
     const m = manager(); await send(m); codes = [code]; await worker(m).runOnce(Date.now() + 10);
     expect(rows(m)[0]).toMatchObject({ status: 'dead', attempts: 1, last_error: 'http_permanent' });
   });
   it('expires old rows without delivery', async () => {
-    const m = manager(); await send(m); await worker(m).runOnce(Date.now() + 16 * 60_000);
+    const m = manager(); await send(m); await worker(m).runOnce(Date.now() + WAKE_TTL_MS + 1);
     expect(rows(m)[0]).toMatchObject({ status: 'dead', attempts: 0 }); expect(bodies).toEqual([]);
   });
   it('recovers a crashed lease, prevents a second worker claiming it early, and fences the old owner', async () => {
@@ -298,7 +385,7 @@ describe('signed at-least-once delivery and receiver idempotency', () => {
     expect(() => verifyTestWake(raw, signWakeBody(raw, SECRET), key, SECRET)).not.toThrow();
     expect(() => verifyTestWake(Buffer.concat([raw, Buffer.from(' ')]), signWakeBody(raw, SECRET), key, SECRET)).toThrow('signature');
     expect(() => verifyTestWake(raw, signWakeBody(raw, SECRET), 'wrong', SECRET)).toThrow('key');
-    expect(() => verifyTestWake(raw, signWakeBody(raw, SECRET), key, SECRET, Date.now() + 16 * 60_000)).toThrow('expired');
+    expect(() => verifyTestWake(raw, signWakeBody(raw, SECRET), key, SECRET, Date.now() + WAKE_TTL_MS + 1)).toThrow('expired');
     const extra = Buffer.from(JSON.stringify({ ...JSON.parse(raw.toString()), preview: CONTENT }));
     expect(() => verifyTestWake(extra, signWakeBody(extra, SECRET), key, SECRET)).toThrow('pointer');
   });

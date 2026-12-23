@@ -13,11 +13,13 @@ export interface WakePointer {
   messageId: string; from: string; messageType: string; priority: string;
   sentAt: string; idempotencyKey: string;
 }
-type WakeLog = (event: 'enqueue_failed' | 'worker_failed') => void;
+type WakeLog = (event: 'enqueue_failed' | 'worker_failed' | 'wake_dead') => void;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const ID = /^[A-Za-z0-9_.:-]{1,100}$/;
-export const WAKE_TTL_MS = 15 * 60_000;
+export const WAKE_TTL_MS = 2 * 60 * 60_000; // TEST only: immutable pointers can outlast an hourly cap.
 export const WAKE_RETRY_MS = [1000, 5000, 30_000, 120_000] as const;
+export const WAKE_RATE_LIMIT_MAX_DEFERRALS = 3;
+const RATE_LIMIT_FLOOR_MS = 60_000;
 const LEASE_MS = 30_000;
 
 /** Numeric loopback only: no DNS, URL credentials, redirects, or public target. */
@@ -87,7 +89,7 @@ export function verifyTestWake(raw: Buffer, signature: string, key: string, secr
 
 interface WakeRow {
   message_id: string; tenant_id: string; endpoint: string; payload: string;
-  attempts: number; lease_token: string; expires_at: number;
+  attempts: number; rate_limit_deferrals: number; lease_token: string; expires_at: number;
 }
 
 export class WakeOutbox {
@@ -100,14 +102,22 @@ export class WakeOutbox {
       message_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, endpoint TEXT NOT NULL,
       payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending'
         CHECK(status IN ('pending','processing','delivered','dead')),
-      attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0, rate_limit_deferrals INTEGER NOT NULL DEFAULT 0,
+      next_attempt_at INTEGER NOT NULL,
       expires_at INTEGER NOT NULL, lease_until INTEGER, lease_token TEXT,
       last_error TEXT, delivered_at INTEGER
     ); CREATE INDEX IF NOT EXISTS wake_outbox_due ON wake_outbox(status,next_attempt_at);`);
+    // Existing TEST queues retain their immutable payload/expiry; only new rows get the longer TTL.
+    db.transaction(() => {
+      const columns = db.prepare('PRAGMA table_info(wake_outbox)').all() as Array<{ name: string }>;
+      if (!columns.some(column => column.name === 'rate_limit_deferrals')) {
+        db.exec('ALTER TABLE wake_outbox ADD COLUMN rate_limit_deferrals INTEGER NOT NULL DEFAULT 0');
+      }
+    }).immediate();
   }
 
   onReady(notify?: () => void): void { this.notify = notify; }
-  private report(event: 'enqueue_failed' | 'worker_failed'): void {
+  private report(event: Parameters<WakeLog>[0]): void {
     try { this.log(event); } catch { /* Optional diagnostics cannot fail mail. */ }
   }
   signal(): void {
@@ -162,7 +172,8 @@ export class WakeOutbox {
 
   nextDue(): number | null {
     if (this.config.mode === 'off') return null;
-    const row = this.db.prepare(`SELECT MIN(CASE WHEN status='processing' THEN lease_until ELSE next_attempt_at END) AS due
+    const row = this.db.prepare(`SELECT MIN(CASE WHEN status='processing' THEN lease_until
+      ELSE MIN(next_attempt_at,expires_at) END) AS due
       FROM wake_outbox WHERE tenant_id=? AND status IN ('pending','processing')`).get(this.config.tenantId) as any;
     return row?.due ?? null;
   }
@@ -170,11 +181,13 @@ export class WakeOutbox {
   claim(now: number): WakeRow | null {
     if (this.config.mode === 'off' || this.db.inTransaction) return null;
     const config = this.config;
-    return this.db.transaction(() => {
-      this.db.prepare(`UPDATE wake_outbox SET status='dead',last_error='expired_or_exhausted'
+    let dead = 0;
+    const claimed = this.db.transaction(() => {
+      dead = this.db.prepare(`UPDATE wake_outbox SET status='dead',last_error='expired_or_exhausted',
+        lease_until=NULL,lease_token=NULL
         WHERE tenant_id=? AND status IN ('pending','processing')
-        AND (status='pending' OR lease_until<=?) AND (expires_at<? OR attempts>=5)`)
-        .run(config.tenantId, now, now);
+        AND (status='pending' OR lease_until<=?) AND (expires_at<=? OR attempts>=5)`)
+        .run(config.tenantId, now, now).changes;
       const row = this.db.prepare(`SELECT * FROM wake_outbox WHERE tenant_id=?
         AND ((status='pending' AND next_attempt_at<=?) OR (status='processing' AND lease_until<=?))
         ORDER BY next_attempt_at,message_id LIMIT 1`).get(config.tenantId, now, now) as WakeRow | undefined;
@@ -184,12 +197,17 @@ export class WakeOutbox {
         WHERE message_id=? AND tenant_id=?`).run(now + LEASE_MS, token, row.message_id, row.tenant_id);
       return { ...row, attempts: row.attempts + 1, lease_token: token };
     }).immediate();
+    for (let i = 0; i < dead; i++) this.report('wake_dead');
+    return claimed;
   }
 
   async deliver(row: WakeRow, now: number): Promise<void> {
     if (this.config.mode !== 'test') return;
     let status: 'delivered' | 'pending' | 'dead' = 'dead';
     let error: string | null = 'policy_or_payload';
+    let attempts = row.attempts;
+    let deferrals = row.rate_limit_deferrals;
+    let nextAttempt: number | undefined;
     let pointer: WakePointer | undefined;
     try {
       const p = validateWakePointer(JSON.parse(row.payload), now);
@@ -204,13 +222,26 @@ export class WakeOutbox {
     } catch { /* terminal policy/payload failure */ }
     if (pointer) {
       try {
-        const { code, acknowledged } = await postTestWake(row.endpoint, Buffer.from(row.payload, 'utf8'), this.config.secret, pointer.idempotencyKey);
+        const { code, acknowledged, retryAfterMs } = await postTestWake(row.endpoint, Buffer.from(row.payload, 'utf8'), this.config.secret, pointer.idempotencyKey);
         if (acknowledged) { status = 'delivered'; error = null; }
+        else if (code === 429) {
+          // A rate-limit rejection spends its own bounded budget, not a transient delivery attempt.
+          attempts--;
+          const eligible = Math.max(now, Date.now()) + retryAfterMs!;
+          if (deferrals >= WAKE_RATE_LIMIT_MAX_DEFERRALS) {
+            status = 'dead'; error = 'rate_limit_deferrals_exhausted';
+          } else if (eligible >= row.expires_at) {
+            status = 'dead'; error = 'rate_limit_retry_after_expiry';
+          } else {
+            deferrals++;
+            status = 'pending'; error = 'rate_limited'; nextAttempt = eligible;
+          }
+        }
         else if (code >= 200 && code < 300) {
           status = row.attempts < 5 ? 'pending' : 'dead'; error = 'ack_invalid';
         }
         else {
-          const retry = code === 408 || code === 429 || code >= 500;
+          const retry = code === 408 || code >= 500;
           status = retry && row.attempts < 5 ? 'pending' : 'dead';
           error = retry ? 'http_transient' : 'http_permanent';
         }
@@ -218,16 +249,20 @@ export class WakeOutbox {
         status = row.attempts < 5 ? 'pending' : 'dead'; error = 'transport';
       }
     }
+    const completedAt = Math.max(now, Date.now());
     const delay = WAKE_RETRY_MS[Math.min(row.attempts - 1, WAKE_RETRY_MS.length - 1)];
-    this.db.prepare(`UPDATE wake_outbox SET status=?,last_error=?,next_attempt_at=?,
+    const changed = this.db.prepare(`UPDATE wake_outbox SET status=?,last_error=?,next_attempt_at=?,
+      attempts=?,rate_limit_deferrals=?,
       delivered_at=?,lease_token=NULL,lease_until=NULL WHERE message_id=? AND tenant_id=? AND lease_token=?`)
-      .run(status, error, now + delay, status === 'delivered' ? now : null,
+      .run(status, error, nextAttempt ?? Math.min(completedAt + delay, row.expires_at),
+        attempts, deferrals, status === 'delivered' ? completedAt : null,
         row.message_id, row.tenant_id, row.lease_token);
+    if (changed.changes && status === 'dead') this.report('wake_dead');
   }
 }
 
 /** A success code alone cannot prove a wake happened. Read only a bounded, keyed JSON receipt. */
-async function postTestWake(endpoint: string, raw: Buffer, secret: string, key: string): Promise<{ code: number; acknowledged: boolean }> {
+async function postTestWake(endpoint: string, raw: Buffer, secret: string, key: string): Promise<{ code: number; acknowledged: boolean; retryAfterMs?: number }> {
   const url = testEndpoint(endpoint);
   return new Promise((resolve, reject) => {
     const req = request(url, { method: 'POST', headers: {
@@ -235,7 +270,13 @@ async function postTestWake(endpoint: string, raw: Buffer, secret: string, key: 
       'Idempotency-Key': key, 'X-Hub-Signature-256': signWakeBody(raw, secret),
     } }, res => {
       const code = res.statusCode || 0;
-      const invalid = () => { resolve({ code, acknowledged: false }); res.destroy(); };
+      // Delta-seconds only. An enormous valid value becomes Infinity and expires the row;
+      // it must never wrap or fall back to an earlier retry. No response body is consulted.
+      const header = res.headers['retry-after']?.trim();
+      const retryAfterMs = code === 429
+        ? Math.max(RATE_LIMIT_FLOOR_MS, header && /^\d+$/.test(header) ? Number(header) * 1000 : RATE_LIMIT_FLOOR_MS)
+        : undefined;
+      const invalid = () => { resolve({ code, acknowledged: false, retryAfterMs }); res.destroy(); };
       if (code !== 200 || res.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
         invalid(); return;
       }
