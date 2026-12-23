@@ -26,7 +26,17 @@ names. The pilot must remain unable to enqueue without the exact sender's
 valid per-agent proof and `message:send` authority. Do not substitute Grok's
 credential or an alias.
 
-## Private route proposal — awaiting Platform agreement
+## Agreed draft contract
+
+Platform/Grok agreed the private route, ingress requirement, live retries and
+separate signed receipts in HYTHE message
+`77f2f11e-9ef5-4983-bfaf-6785ea273acd` on December 23. This is agreement to
+build and test the draft, not authorization to operate it. Tests use synthetic
+keys and fake numeric-loopback receivers, including when exercising live code.
+The inactive receiver copy still needs its matching live-mode/signature update
+and an independently reviewed, pinned joint acceptance run.
+
+## Private route — deployment remains gated
 
 Use a dedicated **internal** Docker bridge named `hythe-wake-private`, with
 only Hythe and the n8n service attached. Give n8n the alias `hythe-wake-n8n`.
@@ -44,23 +54,65 @@ isolated private receiver listener. The route is not approved until that
 condition is resolved. Container addresses above are observations, not static
 IP assignments; use the reserved alias rather than those ephemeral addresses.
 
-Proposed channel: HMAC-signed raw request bytes and separately signed bounded
+Agreed channel: HMAC-signed raw request bytes and separately signed bounded
 receipt bytes. A separate receipt key avoids trusting unsigned HTTP responses
 from other host/container paths. No raw keys belong in this document, Git,
 Hythe messages, command-line arguments or logs. Endpoint and sender/target
 allowlists are pinned in configuration, never supplied by a message. Redirects
-must not be followed. The live-policy implementation and receiver must agree
-on the exact receipt header before a joint acceptance run.
+must not be followed. The sender accepts only this exact alias/port/path or
+numeric `127.0.0.1` with an explicit port for local fake tests. Alias DNS answers
+must all be IPv4 RFC1918 addresses or numeric loopback; public, link-local or
+mixed answers fail before a connection. The resolved address is used directly,
+with no second lookup or IPv6 fallback. These sender checks do not replace the
+required receiver-side public-ingress denial.
 
-## Retry proposal — awaiting Platform agreement
+## Live configuration and receipts
 
-Keep existing test-mode behavior unchanged until a coordinated contract update.
-For the new live pilot, retry transport errors, 408/5xx and invalid receipts
-until immutable pointer expiry, with proposed waits `1s, 5s, 30s, 120s, 300s`
-and then a 300-second cap. The proposed lifetime is two hours; never refresh
+Live mode has its own configuration namespace and never falls back to test
+keys, endpoints or allowlists. The default remains off; the server disables
+wakes with a constant diagnostic if the selected configuration is invalid.
+
+| Variable | Required live value |
+| --- | --- |
+| `HYTHE_WAKE_MODE` | `live`, only after separate activation approval |
+| `HYTHE_WAKE_LIVE_ENDPOINT` | Exact private URL above; numeric loopback only in disposable tests |
+| `HYTHE_WAKE_LIVE_SENDERS` | Exactly `claude-desktop-ws01` |
+| `HYTHE_WAKE_LIVE_TARGETS` | Exactly `platform` |
+| `HYTHE_WAKE_LIVE_TENANT` | Intended tenant, default `default` |
+| `HYTHE_WAKE_LIVE_SECRET` | Separate live request key, at least 32 characters |
+| `HYTHE_WAKE_LIVE_RECEIPT_SECRET` | Distinct receipt key, at least 32 characters; equal request/receipt keys rejected |
+
+The recipient remains exactly `grok`. The ten-field pointer is unchanged
+except that live mode emits `mode: "live"`, `wakeTarget: "platform"` and the
+sole proven pilot sender. It is signed as before with `X-Hub-Signature-256`
+using the request key. A retained test row cannot be dispatched through live
+mode, or vice versa: a mode mismatch becomes a terminal policy failure without
+HTTP. Changing the mode never upgrades previously queued pointers.
+
+A successful receipt must be HTTP 200 JSON, at most 2048 raw bytes, with
+`X-Hythe-Wake-Receipt-Signature: sha256=<64 lowercase hex characters>`, the
+HMAC-SHA256 of the **exact raw response bytes** under the distinct receipt key.
+Verify the signature in constant time before parsing. Then require the exact
+request `idempotencyKey` and either `status: "delivered"`, or
+`status: "duplicate", delivered: true`. A missing/invalid signature, wrong key,
+malformed JSON or unproven duplicate never marks the row delivered. Non-success
+bodies are discarded; a 429 header can delay retries only within absolute
+expiry. No body, response, signature, header, key or arbitrary error is logged.
+
+## Live retries — agreed, bounded by expiry
+
+Keep existing test-mode behavior unchanged: five ordinary attempts and three
+429 deferrals, with delta-seconds headers only. For the new live pilot, retry
+transport errors, 408/5xx and invalid receipts until immutable pointer expiry,
+with waits `1s, 5s, 30s, 120s, 300s` and then a 300-second cap. The lifetime
+is two hours; never refresh
 `sentAt`, payload bytes or idempotency key on retry. A valid Retry-After must
-not be shortened, including an HTTP-date. A wait beyond expiry ends the row
-without another dispatch. Rate-limit rejections must not enter the receiver's
+not be shortened, including an HTTP-date (interpreted in GMT, including obsolete
+HTTP date forms). The existing 60-second floor also applies to live 429s;
+missing/malformed headers fall back to that floor. Live 429 deferrals do not
+consume ordinary attempts and do not have the test mode's three-deferral cap;
+expiry bounds them. A wait reaching/beyond expiry ends the row without another
+dispatch. Rate-limit rejections must not enter the receiver's
 accepted-ring loop budget. Terminal failures retain the mail and emit a
 constant `wake_dead` diagnostic for the operator's existing log/alert path.
 This adds no reconciliation scanner or automatic agent wake.
@@ -122,8 +174,8 @@ It is incomplete until the live contract and the following pins are filled in:
    Record hashes and non-secret metadata, never dump the database or env file.
 3. **Provision separately:** use the approved offline operator and the client's
    protected key-file mechanism. Preserve deployment/base authentication.
-   Install distinct request and receipt keys privately only if that contract is
-   accepted. Do not issue a key to an asserted sender alias.
+   Install distinct request and receipt keys privately only after separate
+   provisioning approval. Do not issue a key to an asserted sender alias.
 4. **Deploy with wakes off:** the existing production Compose source is
    `docker/pavilion-production.compose.yml`; protected runtime configuration is
    outside Git. Its reviewed deployment form is:
@@ -159,8 +211,9 @@ It is incomplete until the live contract and the following pins are filled in:
    ingress isolation, proof attestation and exact configuration pins may the
    operator select live mode. The sole sender is `claude-desktop-ws01`, target
    `platform`, mailbox `grok`. A real canary needs separate explicit approval;
-   do not use ordinary mail as an accidental canary. Activation/canary commands
-   will be filled in only after the contract and tests are accepted.
+   do not use ordinary mail as an accidental canary. Activation configuration
+   is listed above; a command that actually selects it is deliberately deferred
+   until the sender/receiver joint tests and operational pins are accepted.
 7. **Off switch:** return protected runtime configuration to
    `HYTHE_WAKE_MODE=off` and gracefully recreate only Hythe using the pinned
    image and the reviewed Compose form above. Restore/verify its private

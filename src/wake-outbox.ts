@@ -1,23 +1,28 @@
-/** ADR-001 draft: deliberately OFF or loopback TEST only. No live-wake mode. */
+/** ADR-001 draft: default OFF; TEST stays loopback, LIVE is a pinned Platform pilot. */
 import type Database from 'better-sqlite3';
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { request } from 'node:http';
+import { lookup } from 'node:dns';
+import type { LookupFunction } from 'node:net';
 import type { RequestContext } from './middleware/auth/types.js';
 
-export type WakeConfig = { mode: 'off' } | {
-  mode: 'test'; endpoint: string; secret: string;
+interface WakeChannel {
+  endpoint: string; secret: string;
   tenantId: string; recipients: readonly string[]; targets: readonly string[]; senders: readonly string[];
-};
+}
+export type WakeConfig = { mode: 'off' } | ({ mode: 'test' } & WakeChannel) |
+  ({ mode: 'live'; receiptSecret: string } & WakeChannel);
 export interface WakePointer {
-  kind: 'hythe-mail'; mode: 'test'; wakeTarget: 'txgrok' | 'platform'; to: 'grok';
+  kind: 'hythe-mail'; mode: 'test' | 'live'; wakeTarget: 'txgrok' | 'platform'; to: 'grok';
   messageId: string; from: string; messageType: string; priority: string;
   sentAt: string; idempotencyKey: string;
 }
 type WakeLog = (event: 'enqueue_failed' | 'worker_failed' | 'wake_dead') => void;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const ID = /^[A-Za-z0-9_.:-]{1,100}$/;
-export const WAKE_TTL_MS = 2 * 60 * 60_000; // TEST only: immutable pointers can outlast an hourly cap.
+export const WAKE_TTL_MS = 2 * 60 * 60_000; // Immutable in both modes; retries never refresh sentAt.
 export const WAKE_RETRY_MS = [1000, 5000, 30_000, 120_000] as const;
+export const WAKE_LIVE_RETRY_MS = [...WAKE_RETRY_MS, 300_000] as const;
 export const WAKE_RATE_LIMIT_MAX_DEFERRALS = 3;
 const RATE_LIMIT_FLOOR_MS = 60_000;
 const LEASE_MS = 30_000;
@@ -32,24 +37,59 @@ export function testEndpoint(value: string): URL {
   return url;
 }
 
+/** Fixed private Docker route, or numeric loopback for isolated fake acceptance tests. */
+export function liveEndpoint(value: string): URL {
+  const url = new URL(value);
+  if (url.hostname === '127.0.0.1') return testEndpoint(value);
+  if (url.protocol !== 'http:' || url.hostname !== 'hythe-wake-n8n' || url.port !== '5678' ||
+      url.pathname !== '/webhook/hythe-wake-platform' || url.username || url.password || url.search || url.hash) {
+    throw new Error('Wake live endpoint must be the pinned private Platform route');
+  }
+  return url;
+}
+
+// Resolve the single allowed alias without ever connecting to a public address.
+const privateLookup: LookupFunction = (hostname, _options, callback) => {
+  lookup(hostname, { family: 4, all: true }, (error, addresses) => {
+    const privateAddress = (address: string) => {
+      const [a, b] = address.split('.').map(Number);
+      return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || address === '127.0.0.1';
+    };
+    if (error || !addresses.length || addresses.some(item => !privateAddress(item.address))) {
+      callback(new Error('Wake private route resolution failed'), '', 4); return;
+    }
+    // family:4 also prevents an unvalidated IPv6/auto-family fallback.
+    callback(null, addresses[0].address, 4);
+  });
+};
+
 export function validateWakeConfig(config: WakeConfig): void {
   if (config.mode === 'off') return;
-  if (config.mode !== 'test') throw new Error('Only off and test wake modes exist');
-  testEndpoint(config.endpoint);
+  if (config.mode !== 'test' && config.mode !== 'live') throw new Error('Invalid wake mode');
+  if (config.mode === 'test') testEndpoint(config.endpoint);
+  else liveEndpoint(config.endpoint);
   if (config.secret.length < 32 || !config.tenantId || config.recipients.length !== 1 ||
       config.recipients[0] !== 'grok' || config.targets.length !== 1 || !['txgrok', 'platform'].includes(config.targets[0]) || !config.senders.length ||
-      !config.senders.every(id => ID.test(id))) throw new Error('Invalid test wake configuration');
+      !config.senders.every(id => ID.test(id))) throw new Error('Invalid wake configuration');
+  if (config.mode === 'live' && (config.receiptSecret.length < 32 || config.receiptSecret === config.secret ||
+      config.targets[0] !== 'platform' || config.senders.length !== 1 || config.senders[0] !== 'claude-desktop-ws01')) {
+    throw new Error('Invalid Platform pilot configuration');
+  }
 }
 
 export function wakeConfigFromEnvironment(env: NodeJS.ProcessEnv = process.env): WakeConfig {
   if (!env.HYTHE_WAKE_MODE || env.HYTHE_WAKE_MODE === 'off') return { mode: 'off' };
-  const config: WakeConfig = {
-    mode: env.HYTHE_WAKE_MODE as 'test',
-    endpoint: env.HYTHE_WAKE_TEST_ENDPOINT || '', secret: env.HYTHE_WAKE_TEST_SECRET || '',
-    tenantId: env.HYTHE_WAKE_TEST_TENANT || 'default', recipients: ['grok'],
-    targets: (env.HYTHE_WAKE_TEST_TARGETS ?? 'txgrok').split(',').filter(Boolean),
-    senders: (env.HYTHE_WAKE_TEST_SENDERS || '').split(',').filter(Boolean),
+  if (env.HYTHE_WAKE_MODE !== 'test' && env.HYTHE_WAKE_MODE !== 'live') throw new Error('Invalid wake mode');
+  const prefix = env.HYTHE_WAKE_MODE === 'live' ? 'HYTHE_WAKE_LIVE_' : 'HYTHE_WAKE_TEST_';
+  const channel: WakeChannel = {
+    endpoint: env[prefix + 'ENDPOINT'] || '', secret: env[prefix + 'SECRET'] || '',
+    tenantId: env[prefix + 'TENANT'] || 'default', recipients: ['grok'],
+    targets: (env[prefix + 'TARGETS'] ?? (env.HYTHE_WAKE_MODE === 'test' ? 'txgrok' : '')).split(',').filter(Boolean),
+    senders: (env[prefix + 'SENDERS'] || '').split(',').filter(Boolean),
   };
+  const config: WakeConfig = env.HYTHE_WAKE_MODE === 'live'
+    ? { ...channel, mode: 'live', receiptSecret: env.HYTHE_WAKE_LIVE_RECEIPT_SECRET || '' }
+    : { ...channel, mode: 'test' };
   validateWakeConfig(config);
   return config;
 }
@@ -63,7 +103,8 @@ export function validateWakePointer(value: unknown, now = Date.now()): WakePoint
   const keys = ['kind', 'mode', 'wakeTarget', 'to', 'messageId', 'from', 'messageType', 'priority', 'sentAt', 'idempotencyKey'];
   if (!p || typeof p !== 'object' || Object.keys(p).length !== keys.length ||
       !keys.every(k => Object.prototype.hasOwnProperty.call(p, k)) ||
-      p.kind !== 'hythe-mail' || p.mode !== 'test' || !['txgrok', 'platform'].includes(p.wakeTarget) || p.to !== 'grok' ||
+      p.kind !== 'hythe-mail' || !['test', 'live'].includes(p.mode) || !['txgrok', 'platform'].includes(p.wakeTarget) || p.to !== 'grok' ||
+      (p.mode === 'live' && (p.wakeTarget !== 'platform' || p.from !== 'claude-desktop-ws01')) ||
       typeof p.messageId !== 'string' || !UUID.test(p.messageId) ||
       typeof p.from !== 'string' || !ID.test(p.from) ||
       !['direct', 'info', 'task', 'query', 'response', 'collaboration'].includes(p.messageType) ||
@@ -71,19 +112,23 @@ export function validateWakePointer(value: unknown, now = Date.now()): WakePoint
       p.idempotencyKey !== `hythe:${p.messageId}` || typeof p.sentAt !== 'string' ||
       !Number.isFinite(Date.parse(p.sentAt)) || new Date(p.sentAt).toISOString() !== p.sentAt ||
       now - Date.parse(p.sentAt) > WAKE_TTL_MS || Date.parse(p.sentAt) - now > 60_000) {
-    throw new Error('Invalid or expired test wake pointer');
+    throw new Error('Invalid or expired wake pointer');
   }
   return p;
 }
 
 /** Receiver helper: authenticate raw bytes BEFORE parsing. Never returns message text. */
+function validSignature(raw: Buffer, signature: string, secret: string): boolean {
+  return /^sha256=[a-f0-9]{64}$/.test(signature) &&
+    timingSafeEqual(Buffer.from(signature.slice(7), 'hex'), Buffer.from(signWakeBody(raw, secret).slice(7), 'hex'));
+}
+
 export function verifyTestWake(raw: Buffer, signature: string, key: string, secret: string, now = Date.now()): WakePointer {
-  if (raw.length > 2048 || !/^sha256=[a-f0-9]{64}$/.test(signature) ||
-      !timingSafeEqual(Buffer.from(signature.slice(7), 'hex'), Buffer.from(signWakeBody(raw, secret).slice(7), 'hex'))) {
+  if (raw.length > 2048 || !validSignature(raw, signature, secret)) {
     throw new Error('Invalid wake signature');
   }
   const pointer = validateWakePointer(JSON.parse(raw.toString('utf8')), now);
-  if (key !== pointer.idempotencyKey) throw new Error('Invalid wake key');
+  if (pointer.mode !== 'test' || key !== pointer.idempotencyKey) throw new Error('Invalid test wake key or mode');
   return pointer;
 }
 
@@ -126,7 +171,7 @@ export class WakeOutbox {
   }
 
   private registered(endpoint: string, tenantId: string): boolean {
-    if (this.config.mode !== 'test' || tenantId !== this.config.tenantId || endpoint !== this.config.endpoint) return false;
+    if (this.config.mode === 'off' || tenantId !== this.config.tenantId || endpoint !== this.config.endpoint) return false;
     const row = this.db.prepare(`SELECT endpoint,status,metadata_json FROM agent_registrations
       WHERE tenant_id=? AND agent_id='grok'`).get(tenantId) as any;
     if (!row || row.status !== 'active' || row.endpoint !== endpoint) return false;
@@ -139,7 +184,7 @@ export class WakeOutbox {
 
   /** Called INSIDE storeMessage's transaction; a savepoint isolates optional enqueue errors. */
   enqueue(messageId: string, wakeTarget: unknown, context?: RequestContext): void {
-    if (this.config.mode !== 'test' || typeof wakeTarget !== 'string' || !this.config.targets.includes(wakeTarget)) return;
+    if (this.config.mode === 'off' || typeof wakeTarget !== 'string' || !this.config.targets.includes(wakeTarget)) return;
     const config = this.config;
     try {
       this.db.transaction(() => {
@@ -150,10 +195,10 @@ export class WakeOutbox {
             !principal.scopes.includes('message:send') || !config.senders.includes(m.from_agent) ||
             !config.recipients.includes(m.to_agent) || m.to_agent !== 'grok' ||
             context?.tenantId !== m.tenant_id || !this.registered(config.endpoint, m.tenant_id)) return;
-        // Type/priority urgency policy and batching remain with the fake router; no live effects exist.
+        // Explicit routing never grants task execution; receiver policy remains independent.
         const sentAt = new Date(m.created_at.includes('T') ? m.created_at : m.created_at.replace(' ', 'T') + 'Z').toISOString();
         const pointer: WakePointer = {
-          kind: 'hythe-mail', mode: 'test', wakeTarget: wakeTarget as WakePointer['wakeTarget'], to: 'grok', messageId,
+          kind: 'hythe-mail', mode: config.mode, wakeTarget: wakeTarget as WakePointer['wakeTarget'], to: 'grok', messageId,
           from: m.from_agent, messageType: m.message_type, priority: m.priority,
           sentAt, idempotencyKey: `hythe:${messageId}`,
         };
@@ -186,8 +231,8 @@ export class WakeOutbox {
       dead = this.db.prepare(`UPDATE wake_outbox SET status='dead',last_error='expired_or_exhausted',
         lease_until=NULL,lease_token=NULL
         WHERE tenant_id=? AND status IN ('pending','processing')
-        AND (status='pending' OR lease_until<=?) AND (expires_at<=? OR attempts>=5)`)
-        .run(config.tenantId, now, now).changes;
+        AND (status='pending' OR lease_until<=?) AND (expires_at<=? OR (?='test' AND attempts>=5))`)
+        .run(config.tenantId, now, now, config.mode).changes;
       const row = this.db.prepare(`SELECT * FROM wake_outbox WHERE tenant_id=?
         AND ((status='pending' AND next_attempt_at<=?) OR (status='processing' AND lease_until<=?))
         ORDER BY next_attempt_at,message_id LIMIT 1`).get(config.tenantId, now, now) as WakeRow | undefined;
@@ -202,7 +247,8 @@ export class WakeOutbox {
   }
 
   async deliver(row: WakeRow, now: number): Promise<void> {
-    if (this.config.mode !== 'test') return;
+    if (this.config.mode === 'off') return;
+    const live = this.config.mode === 'live';
     let status: 'delivered' | 'pending' | 'dead' = 'dead';
     let error: string | null = 'policy_or_payload';
     let attempts = row.attempts;
@@ -214,7 +260,7 @@ export class WakeOutbox {
       const lease = this.db.prepare('SELECT lease_token,lease_until FROM wake_outbox WHERE message_id=? AND tenant_id=?')
         .get(row.message_id, row.tenant_id) as any;
       if (lease?.lease_token !== row.lease_token || lease.lease_until <= now) return;
-      if (p.messageId === row.message_id && this.config.targets.includes(p.wakeTarget) && this.config.senders.includes(p.from) &&
+      if (p.mode === this.config.mode && p.messageId === row.message_id && this.config.targets.includes(p.wakeTarget) && this.config.senders.includes(p.from) &&
           this.registered(row.endpoint, row.tenant_id) &&
           this.db.prepare('SELECT 1 FROM ai_messages WHERE id=? AND tenant_id=?').get(row.message_id, row.tenant_id)) {
         pointer = p;
@@ -222,13 +268,13 @@ export class WakeOutbox {
     } catch { /* terminal policy/payload failure */ }
     if (pointer) {
       try {
-        const { code, acknowledged, retryAfterMs } = await postTestWake(row.endpoint, Buffer.from(row.payload, 'utf8'), this.config.secret, pointer.idempotencyKey);
+        const { code, acknowledged, retryAfterMs } = await postWake(this.config, row.endpoint, Buffer.from(row.payload, 'utf8'), pointer.idempotencyKey);
         if (acknowledged) { status = 'delivered'; error = null; }
         else if (code === 429) {
-          // A rate-limit rejection spends its own bounded budget, not a transient delivery attempt.
+          // TEST has a separate three-deferral limit; LIVE is bounded by immutable expiry.
           attempts--;
           const eligible = Math.max(now, Date.now()) + retryAfterMs!;
-          if (deferrals >= WAKE_RATE_LIMIT_MAX_DEFERRALS) {
+          if (!live && deferrals >= WAKE_RATE_LIMIT_MAX_DEFERRALS) {
             status = 'dead'; error = 'rate_limit_deferrals_exhausted';
           } else if (eligible >= row.expires_at) {
             status = 'dead'; error = 'rate_limit_retry_after_expiry';
@@ -238,19 +284,20 @@ export class WakeOutbox {
           }
         }
         else if (code >= 200 && code < 300) {
-          status = row.attempts < 5 ? 'pending' : 'dead'; error = 'ack_invalid';
+          status = live || row.attempts < 5 ? 'pending' : 'dead'; error = 'ack_invalid';
         }
         else {
           const retry = code === 408 || code >= 500;
-          status = retry && row.attempts < 5 ? 'pending' : 'dead';
+          status = retry && (live || row.attempts < 5) ? 'pending' : 'dead';
           error = retry ? 'http_transient' : 'http_permanent';
         }
       } catch {
-        status = row.attempts < 5 ? 'pending' : 'dead'; error = 'transport';
+        status = live || row.attempts < 5 ? 'pending' : 'dead'; error = 'transport';
       }
     }
     const completedAt = Math.max(now, Date.now());
-    const delay = WAKE_RETRY_MS[Math.min(row.attempts - 1, WAKE_RETRY_MS.length - 1)];
+    const delays = live ? WAKE_LIVE_RETRY_MS : WAKE_RETRY_MS;
+    const delay = delays[Math.min(row.attempts - 1, delays.length - 1)];
     const changed = this.db.prepare(`UPDATE wake_outbox SET status=?,last_error=?,next_attempt_at=?,
       attempts=?,rate_limit_deferrals=?,
       delivered_at=?,lease_token=NULL,lease_until=NULL WHERE message_id=? AND tenant_id=? AND lease_token=?`)
@@ -261,20 +308,29 @@ export class WakeOutbox {
   }
 }
 
-/** A success code alone cannot prove a wake happened. Read only a bounded, keyed JSON receipt. */
-async function postTestWake(endpoint: string, raw: Buffer, secret: string, key: string): Promise<{ code: number; acknowledged: boolean; retryAfterMs?: number }> {
-  const url = testEndpoint(endpoint);
+function retryAfterDelay(header: string | undefined, live: boolean): number {
+  if (header && /^\d+$/.test(header)) return Math.max(RATE_LIMIT_FLOOR_MS, Number(header) * 1000);
+  // HTTP-date includes IMF-fixdate and the two obsolete formats allowed by HTTP.
+  const httpDate = header && /^(?:[A-Z][a-z]{2}, .+ GMT|[A-Z][a-z]+, .+ GMT|[A-Z][a-z]{2} [A-Z][a-z]{2} +\d{1,2} \d{2}:\d{2}:\d{2} \d{4})$/.test(header);
+  // asctime has no literal zone; HTTP defines it as GMT, never the host's local timezone.
+  const parsed = live && httpDate ? Date.parse(header.endsWith(' GMT') ? header : header + ' GMT') : NaN;
+  return Math.max(RATE_LIMIT_FLOOR_MS, Number.isFinite(parsed) ? parsed - Date.now() : RATE_LIMIT_FLOOR_MS);
+}
+
+/** LIVE authenticates exact bounded receipt bytes before parsing; TEST keeps its existing contract. */
+async function postWake(config: Exclude<WakeConfig, { mode: 'off' }>, endpoint: string, raw: Buffer, key: string): Promise<{ code: number; acknowledged: boolean; retryAfterMs?: number }> {
+  const url = config.mode === 'live' ? liveEndpoint(endpoint) : testEndpoint(endpoint);
   return new Promise((resolve, reject) => {
-    const req = request(url, { method: 'POST', headers: {
+    const req = request(url, { method: 'POST', family: 4,
+      ...(config.mode === 'live' ? { lookup: privateLookup } : {}), headers: {
       'Content-Type': 'application/json', 'Content-Length': raw.length,
-      'Idempotency-Key': key, 'X-Hub-Signature-256': signWakeBody(raw, secret),
+      'Idempotency-Key': key, 'X-Hub-Signature-256': signWakeBody(raw, config.secret),
     } }, res => {
       const code = res.statusCode || 0;
-      // Delta-seconds only. An enormous valid value becomes Infinity and expires the row;
-      // it must never wrap or fall back to an earlier retry. No response body is consulted.
+      // Huge delta-seconds become Infinity and expire the row, never an early retry.
       const header = res.headers['retry-after']?.trim();
       const retryAfterMs = code === 429
-        ? Math.max(RATE_LIMIT_FLOOR_MS, header && /^\d+$/.test(header) ? Number(header) * 1000 : RATE_LIMIT_FLOOR_MS)
+        ? retryAfterDelay(header, config.mode === 'live')
         : undefined;
       const invalid = () => { resolve({ code, acknowledged: false, retryAfterMs }); res.destroy(); };
       if (code !== 200 || res.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
@@ -291,7 +347,12 @@ async function postTestWake(endpoint: string, raw: Buffer, secret: string, key: 
       res.once('aborted', () => reject(new Error('Wake receipt incomplete')));
       res.once('end', () => {
         try {
-          const receipt = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          const receiptRaw = Buffer.concat(chunks);
+          if (config.mode === 'live' && !validSignature(receiptRaw,
+              String(res.headers['x-hythe-wake-receipt-signature'] || ''), config.receiptSecret)) {
+            resolve({ code, acknowledged: false }); return;
+          }
+          const receipt = JSON.parse(receiptRaw.toString('utf8'));
           const acknowledged = receipt?.idempotencyKey === key &&
             (receipt.status === 'delivered' || (receipt.status === 'duplicate' && receipt.delivered === true));
           resolve({ code, acknowledged });

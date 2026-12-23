@@ -5449,7 +5449,7 @@ export class NeuralMCPServer {
     if (this.resourceShutdownPromise) return this.resourceShutdownPromise;
 
     const hasAsyncListeners = Boolean(this.httpServer?.listening || this.messageHubStarted ||
-      this.memoryManager.wakeOutbox.config.mode === 'test');
+      this.memoryManager.wakeOutbox.config.mode !== 'off');
     if (!hasAsyncListeners) {
       // Most in-process tests construct the app without calling start(). Keep
       // their historical fire-and-forget close safe while still returning an

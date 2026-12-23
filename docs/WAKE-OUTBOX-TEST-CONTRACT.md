@@ -1,6 +1,6 @@
 # ADR-001 wake outbox: test contract v1
 
-This is a **draft, test-only** implementation under Tomas's December 21, 2026
+This is the **draft TEST-mode contract** under Tomas's December 21, 2026
 approval. It does not approve merge, deployment, Pavilion restart, workflow
 activation, production credentials, public endpoints, or a real agent wake.
 The authoritative decision record is HYTHE entity `hythe-doorbell-router`.
@@ -170,9 +170,12 @@ tradeoff and its operator alerting before activation.
 
 ## Local configuration and verification
 
-Only `HYTHE_WAKE_MODE=off` (the default) and `HYTHE_WAKE_MODE=test` exist. There
-is no live mode. An invalid test configuration disables wakes without printing
-its contents. Test mode additionally requires:
+`HYTHE_WAKE_MODE=off` remains the default. This document describes
+`HYTHE_WAKE_MODE=test`; the newly drafted live Platform policy has separate
+configuration and signed receipts in
+[WAKE-PLATFORM-PILOT.md](WAKE-PLATFORM-PILOT.md). It is being built/tested only
+and has no operational approval. An invalid configuration disables wakes
+without printing its contents. Test mode additionally requires:
 
 - `HYTHE_WAKE_TEST_ENDPOINT`: exact HTTP URL on numeric `127.0.0.1` with an
   explicit port; no URL credentials, query, fragment, DNS name, HTTPS/public URL,

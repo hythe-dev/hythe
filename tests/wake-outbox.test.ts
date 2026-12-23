@@ -485,7 +485,7 @@ describe('signed at-least-once delivery and receiver idempotency', () => {
     const extra = Buffer.from(JSON.stringify({ ...JSON.parse(raw.toString()), preview: CONTENT }));
     expect(() => verifyTestWake(extra, signWakeBody(extra, SECRET), key, SECRET)).toThrow('pointer');
   });
-  it('cannot configure live mode, other recipients or non-loopback endpoints', () => {
+  it('rejects incomplete live config, other recipients or non-loopback test endpoints', () => {
     expect(wakeConfigFromEnvironment({})).toEqual({ mode: 'off' });
     expect(() => wakeConfigFromEnvironment({ HYTHE_WAKE_MODE: 'live' })).toThrow();
     for (const bad of ['https://example.com/hook', 'http://localhost:123/hook', 'http://user:pass@127.0.0.1:123/hook', 'http://127.0.0.1:123/hook?secret=x']) {
