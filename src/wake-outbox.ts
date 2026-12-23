@@ -9,7 +9,7 @@ export type WakeConfig = { mode: 'off' } | {
   tenantId: string; recipients: readonly string[]; targets: readonly string[]; senders: readonly string[];
 };
 export interface WakePointer {
-  kind: 'hythe-mail'; mode: 'test'; wakeTarget: 'txgrok'; to: 'grok';
+  kind: 'hythe-mail'; mode: 'test'; wakeTarget: 'txgrok' | 'platform'; to: 'grok';
   messageId: string; from: string; messageType: string; priority: string;
   sentAt: string; idempotencyKey: string;
 }
@@ -37,7 +37,7 @@ export function validateWakeConfig(config: WakeConfig): void {
   if (config.mode !== 'test') throw new Error('Only off and test wake modes exist');
   testEndpoint(config.endpoint);
   if (config.secret.length < 32 || !config.tenantId || config.recipients.length !== 1 ||
-      config.recipients[0] !== 'grok' || config.targets.length !== 1 || config.targets[0] !== 'txgrok' || !config.senders.length ||
+      config.recipients[0] !== 'grok' || config.targets.length !== 1 || !['txgrok', 'platform'].includes(config.targets[0]) || !config.senders.length ||
       !config.senders.every(id => ID.test(id))) throw new Error('Invalid test wake configuration');
 }
 
@@ -63,7 +63,7 @@ export function validateWakePointer(value: unknown, now = Date.now()): WakePoint
   const keys = ['kind', 'mode', 'wakeTarget', 'to', 'messageId', 'from', 'messageType', 'priority', 'sentAt', 'idempotencyKey'];
   if (!p || typeof p !== 'object' || Object.keys(p).length !== keys.length ||
       !keys.every(k => Object.prototype.hasOwnProperty.call(p, k)) ||
-      p.kind !== 'hythe-mail' || p.mode !== 'test' || p.wakeTarget !== 'txgrok' || p.to !== 'grok' ||
+      p.kind !== 'hythe-mail' || p.mode !== 'test' || !['txgrok', 'platform'].includes(p.wakeTarget) || p.to !== 'grok' ||
       typeof p.messageId !== 'string' || !UUID.test(p.messageId) ||
       typeof p.from !== 'string' || !ID.test(p.from) ||
       !['direct', 'info', 'task', 'query', 'response', 'collaboration'].includes(p.messageType) ||
@@ -153,7 +153,7 @@ export class WakeOutbox {
         // Type/priority urgency policy and batching remain with the fake router; no live effects exist.
         const sentAt = new Date(m.created_at.includes('T') ? m.created_at : m.created_at.replace(' ', 'T') + 'Z').toISOString();
         const pointer: WakePointer = {
-          kind: 'hythe-mail', mode: 'test', wakeTarget: 'txgrok', to: 'grok', messageId,
+          kind: 'hythe-mail', mode: 'test', wakeTarget: wakeTarget as WakePointer['wakeTarget'], to: 'grok', messageId,
           from: m.from_agent, messageType: m.message_type, priority: m.priority,
           sentAt, idempotencyKey: `hythe:${messageId}`,
         };
@@ -310,6 +310,9 @@ export class WakeWorker {
   private timer?: NodeJS.Timeout;
   private active = false;
   private flight?: Promise<void>;
+  private failures = 0;
+  private retryAfter = 0;
+  private nextDiagnostic = 0;
   constructor(private readonly outbox: WakeOutbox, private readonly log: WakeLog = () => {}) {}
   start(): void {
     if (this.active || this.outbox.config.mode === 'off') return;
@@ -320,14 +323,39 @@ export class WakeWorker {
   private schedule(): void {
     if (!this.active || this.flight) return;
     if (this.timer) clearTimeout(this.timer);
-    const due = this.outbox.nextDue();
-    if (due == null) { this.timer = undefined; return; }
+    this.timer = undefined;
+    const now = Date.now();
+    if (this.retryAfter > now) { this.arm(this.retryAfter - now, false); return; }
+    try {
+      const due = this.outbox.nextDue();
+      if (due == null) { this.recovered(); return; }
+      this.arm(Math.max(0, due - now), true);
+    } catch {
+      this.failed();
+      this.arm(Math.max(0, this.retryAfter - Date.now()), false);
+    }
+  }
+  private failed(): void {
+    const now = Date.now();
+    this.retryAfter = now + Math.min(1000 * 2 ** Math.min(this.failures++, 6), 60_000);
+    if (now >= this.nextDiagnostic) {
+      this.nextDiagnostic = now + 60_000;
+      try { this.log('worker_failed'); } catch { /* Diagnostics must not fail mail or the worker. */ }
+    }
+  }
+  private recovered(): void {
+    this.failures = 0; this.retryAfter = 0; this.nextDiagnostic = 0;
+  }
+  private arm(delay: number, dispatch: boolean): void {
+    if (!this.active) return;
     this.timer = setTimeout(() => {
       this.timer = undefined;
-      this.flight = this.runOnce().catch(() => this.log('worker_failed')).finally(() => {
+      if (!dispatch) { this.schedule(); return; }
+      // Both branches settle successfully; scheduling and diagnostics also contain their own failures.
+      this.flight = this.runOnce().then(() => this.recovered(), () => this.failed()).then(() => {
         this.flight = undefined; this.schedule();
       });
-    }, Math.max(0, due - Date.now()));
+    }, delay);
     this.timer.unref();
   }
   async runOnce(now = Date.now()): Promise<void> {

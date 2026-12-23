@@ -470,9 +470,10 @@ Parameters
     "wakeTarget": {
       "type": "string",
       "enum": [
-        "txgrok"
+        "txgrok",
+        "platform"
       ],
-      "description": "Explicit TxGrok test delivery selector for a direct message. No selector means no wake. Server-side test-mode, registration, proven-sender and allowlist checks still apply; never permission to execute."
+      "description": "Explicit delivery selector for a direct message to the shared grok mailbox. No selector means no wake. Server-side mode, pinned registration, credential-proven sender and target allowlists still apply; never permission to execute."
     },
     "supersedes": {
       "type": "array",

@@ -38,11 +38,11 @@ const managers: MemoryManager[] = [];
 const workers: WakeWorker[] = [];
 let databaseNumber = 0;
 
-function config(): WakeConfig {
+function config(): Extract<WakeConfig, { mode: 'test' }> {
   return { mode: 'test', endpoint, secret: SECRET, tenantId: 'default', recipients: ['grok'], targets: ['txgrok'], senders: ['test-sender'] };
 }
-function manager(enabled = true): MemoryManager {
-  const m = new MemoryManager(join(directory, `mail-${databaseNumber++}.db`), enabled ? config() : { mode: 'off' });
+function manager(enabled = true, overrides: Partial<Extract<WakeConfig, { mode: 'test' }>> = {}): MemoryManager {
+  const m = new MemoryManager(join(directory, `mail-${databaseNumber++}.db`), enabled ? { ...config(), ...overrides } : { mode: 'off' });
   managers.push(m);
   m.getDb().prepare(`INSERT INTO agent_registrations(agent_id,tenant_id,name,endpoint,status)
     VALUES ('grok','default','Shared Grok identity',?,'active')`).run(endpoint);
@@ -127,6 +127,16 @@ describe('atomic pointer-only test outbox', () => {
     await worker(m).runOnce(Date.now() + 10);
     expect(seen).toEqual([id]); expect(rows(m)[0].status).toBe('delivered');
   });
+  it('selects the Platform test target without changing the mailbox or trusting an asserted pilot sender', async () => {
+    const m = manager(true, { targets: ['platform'], senders: ['claude-desktop-ws01'] });
+    await send(m, { target: 'platform', from: 'claude-desktop-ws01', ctx: { ...DEFAULT_REQUEST_CONTEXT } });
+    await send(m, { target: 'txgrok', from: 'claude-desktop-ws01', ctx: context('claude-desktop-ws01') });
+    expect(rows(m)).toHaveLength(0);
+    const id = await send(m, { target: 'platform', from: 'claude-desktop-ws01', ctx: context('claude-desktop-ws01') });
+    expect(JSON.parse(rows(m)[0].payload)).toMatchObject({ mode: 'test', wakeTarget: 'platform', to: 'grok', from: 'claude-desktop-ws01' });
+    await worker(m).runOnce(Date.now() + 10); expect(seen).toEqual([id]);
+    expect(m.getDb().prepare('SELECT count(*) AS c FROM ai_messages').get()).toEqual({ c: 3 });
+  });
   it('rolls the wake back with mail when a later write in the message transaction fails', async () => {
     const m = manager(); const old = await send(m, { target: undefined });
     m.getDb().exec("CREATE TRIGGER fail_supersession BEFORE UPDATE ON ai_messages BEGIN SELECT RAISE(ABORT,'fixture rollback'); END");
@@ -198,6 +208,9 @@ describe('signed at-least-once delivery and receiver idempotency', () => {
     // Both failures must preserve the same pending/non-delivered invariant (review F4).
     expect(rows(m)[0]).toMatchObject({ status: 'pending', attempts: 1, delivered_at: null });
     expect(['ack_invalid', 'transport']).toContain(rows(m)[0].last_error);
+    // Recover the fake receiver explicitly: a pre-receiver transport timeout can leave
+    // the injected bad acknowledgement unconsumed instead of using it on the retry.
+    acknowledgments = [];
     await w.runOnce(rows(m)[0].next_attempt_at);
     expect(rows(m)[0]).toMatchObject({ status: 'delivered', attempts: 2 });
     expect(seen).toEqual([id]);
@@ -380,6 +393,89 @@ describe('signed at-least-once delivery and receiver idempotency', () => {
     });
     expect(status).toBe(401); expect(seen).toEqual([]);
   });
+  it('contains real SQLite nextDue errors at start and after a flight, even if diagnostics throw', async () => {
+    const m = manager(); await send(m);
+    vi.useFakeTimers();
+    const db = m.getDb();
+    const log = vi.fn(() => { throw new Error('synthetic diagnostic failure'); });
+    const w = new WakeWorker(m.wakeOutbox, log); workers.push(w);
+    vi.spyOn(m.wakeOutbox, 'deliver').mockImplementation(async () => { db.exec('DROP TABLE wake_outbox'); });
+    try {
+      expect(() => w.start()).not.toThrow();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(log).toHaveBeenCalledTimes(1);
+      await expect(w.stop()).resolves.toBeUndefined();
+      // The same real SQLITE_ERROR must also be contained on a fresh start.
+      expect(() => w.start()).not.toThrow();
+      await vi.advanceTimersByTimeAsync(999);
+      expect(log).toHaveBeenCalledTimes(1);
+      await expect(w.stop()).resolves.toBeUndefined();
+    } finally {
+      await w.stop(); vi.useRealTimers();
+      (m.wakeOutbox.deliver as any).mockRestore();
+    }
+  });
+  it('backs off real SQLite claim contention, limits diagnostics, and recovers without dropping mail', async () => {
+    const m = manager(); await send(m);
+    const db = m.getDb(); db.pragma('busy_timeout=0');
+    const path = (db.pragma('database_list') as any[]).find(r => r.name === 'main').file;
+    const lock = new Database(path); lock.exec('BEGIN IMMEDIATE');
+    const claim = vi.spyOn(m.wakeOutbox, 'claim'); const log = vi.fn();
+    const w = new WakeWorker(m.wakeOutbox, log); workers.push(w);
+    vi.useFakeTimers();
+    try {
+      w.start(); await vi.advanceTimersByTimeAsync(0);
+      expect(claim).toHaveBeenCalledTimes(1);
+      // Fresh mail notifications must not bypass the worker error backoff.
+      m.wakeOutbox.signal(); await vi.advanceTimersByTimeAsync(999);
+      expect(claim).toHaveBeenCalledTimes(1);
+      // The retry timer first re-reads eligibility, then arms the due dispatch on the next timer turn.
+      await vi.advanceTimersByTimeAsync(2); expect(claim).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(2001); expect(claim).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(4001); expect(claim).toHaveBeenCalledTimes(4);
+      expect(log).toHaveBeenCalledTimes(1);
+      lock.exec('ROLLBACK');
+      await w.stop(); vi.useRealTimers();
+      w.start(); // Existing backoff is respected; explicitly run a recovery attempt without a timer wait.
+      await w.runOnce(Date.now() + 10);
+      expect(rows(m)[0].status).toBe('delivered');
+      expect(m.getDb().prepare('SELECT count(*) AS c FROM ai_messages').get()).toEqual({ c: 1 });
+    } finally {
+      await w.stop(); vi.useRealTimers();
+      if (lock.inTransaction) lock.exec('ROLLBACK'); lock.close(); claim.mockRestore();
+    }
+  });
+  it('caps repeated real scheduling-query failures at 60 seconds and resets backoff after recovery', async () => {
+    const m = manager(); await send(m); const db = m.getDb();
+    const due = vi.spyOn(m.wakeOutbox, 'nextDue'); const log = vi.fn();
+    const deliver = vi.spyOn(m.wakeOutbox, 'deliver').mockImplementation(async row => {
+      db.prepare("UPDATE wake_outbox SET status='delivered',lease_until=NULL WHERE message_id=?").run(row.message_id);
+    });
+    const w = new WakeWorker(m.wakeOutbox, log); workers.push(w);
+    vi.useFakeTimers();
+    try {
+      db.exec('ALTER TABLE wake_outbox RENAME TO unavailable_wake_outbox');
+      w.start(); expect(due).toHaveBeenCalledTimes(1);
+      for (const [i, delay] of [1000, 2000, 4000, 8000, 16000, 32000, 60000].entries()) {
+        await vi.advanceTimersByTimeAsync(delay - 1); expect(due).toHaveBeenCalledTimes(i + 1);
+        await vi.advanceTimersByTimeAsync(1); expect(due).toHaveBeenCalledTimes(i + 2);
+      }
+      expect(log).toHaveBeenCalledTimes(3); // At most once per minute in one continuous incident.
+      db.exec('ALTER TABLE unavailable_wake_outbox RENAME TO wake_outbox');
+      await vi.advanceTimersByTimeAsync(60001);
+      expect(deliver).toHaveBeenCalledTimes(1); expect(rows(m)[0].status).toBe('delivered');
+      db.exec('ALTER TABLE wake_outbox RENAME TO unavailable_wake_outbox');
+      m.wakeOutbox.signal(); const calls = due.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(999); expect(due).toHaveBeenCalledTimes(calls);
+      await vi.advanceTimersByTimeAsync(1); expect(due).toHaveBeenCalledTimes(calls + 1);
+    } finally {
+      await w.stop(); vi.useRealTimers();
+      if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='unavailable_wake_outbox'").get()) {
+        db.exec('ALTER TABLE unavailable_wake_outbox RENAME TO wake_outbox');
+      }
+      due.mockRestore(); deliver.mockRestore();
+    }
+  });
   it('authenticates exact raw bytes, checks timestamp/key/schema, and rejects extra fields', async () => {
     const m = manager(); await send(m); const raw = Buffer.from(rows(m)[0].payload); const key = JSON.parse(raw.toString()).idempotencyKey;
     expect(() => verifyTestWake(raw, signWakeBody(raw, SECRET), key, SECRET)).not.toThrow();
@@ -396,21 +492,25 @@ describe('signed at-least-once delivery and receiver idempotency', () => {
       expect(() => validateWakeConfig({ ...config(), endpoint: bad } as WakeConfig)).toThrow();
     }
     expect(() => validateWakeConfig({ ...config(), recipients: ['other-agent'] } as WakeConfig)).toThrow();
-    expect(() => validateWakeConfig({ ...config(), targets: ['platform'] } as WakeConfig)).toThrow();
+    expect(() => validateWakeConfig({ ...config(), targets: ['platform'] } as WakeConfig)).not.toThrow();
+    expect(() => validateWakeConfig({ ...config(), targets: ['other-bot'] } as WakeConfig)).toThrow();
   });
 });
 
 describe('real MCP and REST message paths, with only local disposable fixtures', () => {
-  it('passes an explicit direct target to the outbox, but never asserted or broadcast mail', async () => {
+  it.each([
+    { target: 'txgrok', sender: 'test-sender', state: 'enforced' },
+    { target: 'platform', sender: 'claude-desktop-ws01', state: 'staged' },
+  ] as const)('queues proven $sender → $target in observe mode, never asserted or broadcast mail', async ({ target, sender, state }) => {
     const names = ['API_KEY', 'HYTHE_WAKE_MODE', 'HYTHE_WAKE_TEST_ENDPOINT', 'HYTHE_WAKE_TEST_SECRET',
       'HYTHE_WAKE_TEST_SENDERS', 'HYTHE_WAKE_TEST_TARGETS', 'HYTHE_WAKE_TEST_TENANT', 'HYTHE_AGENT_AUTH_MODE'];
     const before = Object.fromEntries(names.map(k => [k, process.env[k]]));
     Object.assign(process.env, {
       API_KEY: 'wake-disposable-api-' + 'a'.repeat(32), HYTHE_AGENT_AUTH_MODE: 'observe',
       HYTHE_WAKE_MODE: 'test', HYTHE_WAKE_TEST_ENDPOINT: endpoint, HYTHE_WAKE_TEST_SECRET: SECRET,
-      HYTHE_WAKE_TEST_SENDERS: 'test-sender', HYTHE_WAKE_TEST_TARGETS: 'txgrok', HYTHE_WAKE_TEST_TENANT: 'default',
+      HYTHE_WAKE_TEST_SENDERS: sender, HYTHE_WAKE_TEST_TARGETS: target, HYTHE_WAKE_TEST_TENANT: 'default',
     });
-    const s = new NeuralMCPServer(0, join(directory, 'api.db'));
+    const s = new NeuralMCPServer(0, join(directory, `api-${target}.db`));
     const http = createServer(s.getExpressApp());
     try {
       await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve));
@@ -419,30 +519,36 @@ describe('real MCP and REST message paths, with only local disposable fixtures',
       m.getDb().prepare(`INSERT INTO agent_registrations(agent_id,tenant_id,name,endpoint,status)
         VALUES ('grok','default','Shared Grok identity',?,'active')`).run(endpoint);
       const credentials = (s as any).agentCredentialStore;
-      credentials.ensurePrincipal({ tenantId: 'default', agentId: 'test-sender', enforcementState: 'enforced', createdBy: 'test' });
-      const issued = credentials.issueCredential({ tenantId: 'default', agentId: 'test-sender',
+      credentials.ensurePrincipal({ tenantId: 'default', agentId: sender, enforcementState: state, createdBy: 'test' });
+      const issued = credentials.issueCredential({ tenantId: 'default', agentId: sender,
         scopes: ['agent:self', 'message:send', 'message:read'], createdBy: 'test' });
-      const call = async (args: any, ctx = context()): Promise<any> => {
+      const whoami = await app.get('/agent/whoami').set('X-API-Key', process.env.API_KEY!)
+        .set('X-Hythe-Agent-Key', issued.token).expect(200);
+      expect(whoami.body).toMatchObject({ agentId: sender, enforcementState: state, authMode: 'observe' });
+      expect(m.getDb().prepare('SELECT agent_id,auth_mode FROM agent_credential_attestations WHERE credential_id=?')
+        .get(issued.credential.credentialId)).toEqual({ agent_id: sender, auth_mode: 'observe' });
+      const call = async (args: any, ctx = context(sender)): Promise<any> => {
         const r = await (s as any)._handleToolCall('send_ai_message', args, ctx);
         expect(r.isError).not.toBe(true); return JSON.parse(r.content[0].text);
       };
-      const result = await call({ to: 'grok', from: 'test-sender', content: CONTENT, wakeTarget: 'txgrok', messageType: 'task' });
+      const result = await call({ to: 'grok', from: sender, content: CONTENT, wakeTarget: target, messageType: 'task' });
       expect(rows(m)).toHaveLength(1);
       expect(rows(m)[0].message_id).toBe(result.messageIds[0].messageId);
-      await call({ to: 'grok', from: 'test-sender', content: CONTENT, wakeTarget: 'txgrok' }, { ...DEFAULT_REQUEST_CONTEXT });
-      await call({ to: 'grok', from: 'test-sender', content: CONTENT });
-      await call({ from: 'test-sender', broadcast: true, content: CONTENT, wakeTarget: 'txgrok' });
+      await call({ to: 'grok', from: sender, content: CONTENT, wakeTarget: target }, { ...DEFAULT_REQUEST_CONTEXT });
+      await call({ to: 'grok', from: sender, content: CONTENT });
+      await call({ from: sender, broadcast: true, content: CONTENT, wakeTarget: target });
       expect(rows(m)).toHaveLength(1);
       const rest = await app.post('/ai-message').set('X-API-Key', process.env.API_KEY!)
-        .set('X-Hythe-Agent-Key', issued.token).send({ to: 'grok', content: CONTENT, wakeTarget: 'txgrok', messageType: 'query' }).expect(200);
+        .set('X-Hythe-Agent-Key', issued.token).send({ to: 'grok', content: CONTENT, wakeTarget: target, messageType: 'query' }).expect(200);
       expect(rows(m)).toHaveLength(2); expect(rows(m).some(r => r.message_id === rest.body.messageId)).toBe(true);
       await app.post('/ai-message').set('X-API-Key', process.env.API_KEY!)
-        .send({ to: 'grok', from: 'test-sender', content: CONTENT, wakeTarget: 'txgrok' }).expect(200);
+        .send({ to: 'grok', from: sender, content: CONTENT, wakeTarget: target }).expect(200);
       await app.post('/ai-message').set('X-API-Key', process.env.API_KEY!)
-        .set('X-Hythe-Agent-Key', issued.token).send({ to: 'grok', broadcast: true, content: CONTENT, wakeTarget: 'txgrok' }).expect(200);
+        .set('X-Hythe-Agent-Key', issued.token).send({ to: 'grok', broadcast: true, content: CONTENT, wakeTarget: target }).expect(200);
       expect(rows(m)).toHaveLength(2);
       const w = worker(m); await w.runOnce(Date.now() + 10); await w.runOnce(Date.now() + 10);
       expect(seen).toHaveLength(2);
+      expect(bodies.every(raw => JSON.parse(raw.toString()).wakeTarget === target)).toBe(true);
       expect(bodies.every(raw => !raw.toString().includes(CONTENT) && !raw.toString().includes(SECRET))).toBe(true);
     } finally {
       await new Promise<void>(resolve => http.close(() => resolve()));

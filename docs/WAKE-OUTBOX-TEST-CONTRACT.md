@@ -17,8 +17,9 @@ independent re-review and the expanded isolated joint run.
 ## Explicit bot selection
 
 All Grok bots share mailbox identity `grok`. A direct send must explicitly set
-`wakeTarget: "txgrok"`; the recipient alone never queues a wake. Broadcast and
-capability-selected sends cannot queue one. Missing/unknown targets, unproven
+`wakeTarget: "txgrok"` or the newly proposed `"platform"` test selector; the
+configured test allowlist selects exactly one. The recipient alone never queues
+a wake. Broadcast and capability-selected sends cannot queue one. Missing/unknown targets, unproven
 senders, non-allowlisted senders/recipients, another tenant, inactive/expired
 registrations, and endpoints that do not match the pinned route are ignored by
 the wake subsystem. They do not prevent ordinary mail delivery.
@@ -102,6 +103,15 @@ Startup recovers pending rows from the outbox. Each attempt claims a fenced,
 30-second lease in an immediate SQLite transaction. The default/off mode makes
 no wake-table writes and creates no worker timer.
 
+Storage failures in scheduling or claiming are contained by the automatic
+worker. They retry after one second, doubling to a 60-second cap; new-message
+notifications cannot bypass the backoff. The constant `worker_failed`
+diagnostic appears at most once per minute during a continuous incident, even
+if its logger throws. Successful recovery resets the incident backoff. Real
+SQLite missing-table and write-lock tests cover startup, post-flight scheduling
+and recovery; no storage exception from those automatic paths escapes startup
+or leaves an unhandled worker rejection.
+
 There are at most five ordinary delivery attempts, with retry delays of 1, 5,
 30, and 120 seconds, a 2-second total HTTP timeout, and a **two-hour TEST-only
 expiration**. Transport errors and HTTP 408/5xx use this retry budget. HTTP 429
@@ -138,7 +148,8 @@ the endpoint pin are rechecked before dispatch.
   without extending its old rows' expiry.
 - The receiver loop guard counts distinct message IDs of **accepted** rings.
   Retries of the same key and rejected 429s do not add loop-guard entries.
-  The sender's wake is still explicit, TxGrok-only, credential-gated and loopback-only.
+  The sender's wake is still explicit, credential-gated and loopback-only. The
+  Platform selector is a separate draft test path, not permission for a real ring.
 - Pending rows wake at the earlier of retry eligibility or expiry. A currently
   processing row waits for its lease, avoiding an expired-row timer spin.
 
@@ -169,12 +180,13 @@ its contents. Test mode additionally requires:
 - `HYTHE_WAKE_TEST_SECRET`: a disposable local fixture of at least 32 characters,
   kept only in process memory/environment, never in queue rows or test reports.
 - `HYTHE_WAKE_TEST_SENDERS`: comma-separated exact authenticated sender IDs.
-- `HYTHE_WAKE_TEST_TARGETS`: explicit bot-selector allowlist, restricted to
-  `txgrok` in this draft (the default). Other/empty lists cannot enable bots.
+- `HYTHE_WAKE_TEST_TARGETS`: exactly one of `txgrok` (the default) or `platform`.
+  Other, empty, or multiple-target lists cannot enable bots.
 - `HYTHE_WAKE_TEST_TENANT`: the explicitly intended tenant, default `default`.
 
-The recipient allowlist is restricted to `grok` and the selector to `txgrok` in
-this draft. Do not provision a production registration or credential to test it.
+The recipient allowlist is restricted to `grok`. Do not provision a production
+registration or credential to test it. The live Platform proposal and its
+separate operational gates are in [WAKE-PLATFORM-PILOT.md](WAKE-PLATFORM-PILOT.md).
 
 ```sh
 npm run typecheck
