@@ -182,7 +182,7 @@ describe('atomic pointer-only test outbox', () => {
     const m = manager(); await send(m, options as any);
     expect(rows(m)).toEqual([]); expect(seen).toEqual([]);
   });
-  it('requires the pinned endpoint and active, non-expired registration', async () => {
+  it('requires the TEST pinned endpoint and active, non-expired registration', async () => {
     const m = manager(); const db = m.getDb();
     db.prepare("UPDATE agent_registrations SET endpoint='http://127.0.0.1:1/unapproved'").run();
     await send(m); expect(rows(m)).toEqual([]);
@@ -352,7 +352,7 @@ describe('signed at-least-once delivery and receiver idempotency', () => {
     expect(rows(m)[0]).toMatchObject({ status: 'dead', last_error: 'expired_or_exhausted' });
     await w.runOnce(Date.now() + WAKE_TTL_MS + 1); expect(log).toHaveBeenCalledTimes(1);
   });
-  it.each([301, 400, 401, 403])('does not retry permanent status %s or follow a redirect', async code => {
+  it.each([301, 400, 401, 403, 404])('does not retry TEST permanent status %s or follow a redirect', async code => {
     const m = manager(); await send(m); codes = [code]; await worker(m).runOnce(Date.now() + 10);
     expect(rows(m)[0]).toMatchObject({ status: 'dead', attempts: 1, last_error: 'http_permanent' });
   });

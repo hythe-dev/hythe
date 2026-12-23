@@ -178,6 +178,7 @@ describe('default-off Platform live draft with synthetic local receivers only', 
 
   it.each([
     { failure: { code: 503 }, reason: 'http_transient', name: '503' },
+    { failure: { code: 404 }, reason: 'http_transient', name: 'temporarily unregistered n8n webhook (404)' },
     { failure: { code: 408 }, reason: 'http_transient', name: '408' },
     { failure: { drop: true }, reason: 'transport', name: 'connection loss' },
     { failure: { signature: 'missing' as const }, reason: 'ack_invalid', name: 'unsigned receipt' },
@@ -193,6 +194,54 @@ describe('default-off Platform live draft with synthetic local receivers only', 
     }
     await w.runOnce(now); expect(row(m)).toMatchObject({ status: 'delivered', attempts: 7 });
     expect(bodies.every(body => body.toString() === row(m).payload)).toBe(true);
+  });
+
+  it.each([400, 401, 403, 409, 410, 422])('keeps live HTTP %s terminal and retains the mail', async code => {
+    const m = manager(); await send(m); actions = [{ code }];
+    await worker(m).runOnce(Date.now() + 10);
+    expect(row(m)).toMatchObject({ status: 'dead', attempts: 1, last_error: 'http_permanent' });
+    expect(m.getDb().prepare('SELECT count(*) AS n FROM ai_messages').get()).toEqual({ n: 1 });
+    expect(bodies).toHaveLength(1); expect(effects.size).toBe(0);
+  });
+
+  it('uses the live config pin despite omitted, changed, expired or malformed discovery metadata', async () => {
+    const m = manager();
+    for (const [discoveryEndpoint, metadata] of [
+      [null, '{}'], ['http://untrusted.invalid:1/never-contact', JSON.stringify({ expiresAt: '2000-01-01T00:00:00Z' })],
+      [null, '{'],
+    ]) {
+      m.getDb().prepare('UPDATE agent_registrations SET endpoint=?,metadata_json=?').run(discoveryEndpoint, metadata);
+      const id = await send(m); await worker(m).runOnce(Date.now() + 10);
+      expect(m.getDb().prepare('SELECT status,endpoint FROM wake_outbox WHERE message_id=?').get(id))
+        .toEqual({ status: 'delivered', endpoint });
+    }
+    expect(bodies).toHaveLength(3); expect(effects.size).toBe(3);
+    // The queue pin must still match config even though discovery endpoint no longer authorizes it.
+    const id = await send(m);
+    m.getDb().prepare('UPDATE wake_outbox SET endpoint=? WHERE message_id=?').run('http://untrusted.invalid:1/never-contact', id);
+    await worker(m).runOnce(Date.now() + 10);
+    expect(m.getDb().prepare('SELECT status FROM wake_outbox WHERE message_id=?').get(id)).toEqual({ status: 'dead' });
+    expect(bodies).toHaveLength(3);
+  });
+
+  it('reports a missing/inactive live registration at most once a minute, without affecting mail or proof checks', async () => {
+    const m = manager(); const logs: string[] = [];
+    (m.wakeOutbox as any).log = (event: string) => logs.push(event);
+    m.getDb().prepare("UPDATE agent_registrations SET status='inactive'").run();
+    await send(m, { ...DEFAULT_REQUEST_CONTEXT }); expect(logs).toEqual([]);
+    await m.storeMessage(SENDER, 'grok', CONTENT, 'task', 'high', undefined, 'other',
+      { ...context(), tenantId: 'other' }, [], 'platform');
+    expect(logs).toEqual([]);
+    await send(m); await send(m); expect(row(m)).toBeUndefined(); expect(logs).toEqual(['wake_unregistered']);
+    m.getDb().prepare('DELETE FROM agent_registrations').run();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60001);
+    try { await send(m); } finally { clock.mockRestore(); }
+    expect(logs).toEqual(['wake_unregistered', 'wake_unregistered']);
+    (m.wakeOutbox as any).log = () => { throw Error('synthetic logger failure'); };
+    const nextClock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120002);
+    try { await expect(send(m)).resolves.toMatch(/^[0-9a-f-]{36}$/); } finally { nextClock.mockRestore(); }
+    expect(m.getDb().prepare('SELECT count(*) AS n FROM ai_messages').get()).toEqual({ n: 6 });
+    expect(bodies).toHaveLength(0);
   });
 
   it('bounds persistent failures by original expiry, retains mail, and emits one dead diagnostic', async () => {
@@ -312,13 +361,52 @@ describe('default-off Platform live draft with synthetic local receivers only', 
       credentials.ensurePrincipal({ tenantId: 'default', agentId: SENDER, enforcementState: 'staged', createdBy: 'test' });
       const issued = credentials.issueCredential({ tenantId: 'default', agentId: SENDER,
         scopes: ['agent:self', 'message:send', 'message:read'], createdBy: 'test' });
+      credentials.ensurePrincipal({ tenantId: 'default', agentId: 'grok', enforcementState: 'staged', createdBy: 'test' });
+      const grokProof = credentials.issueCredential({ tenantId: 'default', agentId: 'grok', scopes: ['agent:self'], createdBy: 'test' });
       await app.post('/ai-message').set('X-API-Key', env.API_KEY).send({ to: 'grok', from: SENDER, content: CONTENT, wakeTarget: 'platform' }).expect(200);
       expect(row(m)).toBeUndefined();
       const whoami = await app.get('/agent/whoami').set('X-API-Key', env.API_KEY).set('X-Hythe-Agent-Key', issued.token).expect(200);
       expect(whoami.body).toMatchObject({ agentId: SENDER, enforcementState: 'staged', authMode: 'observe' });
       await app.post('/ai-message').set('X-API-Key', env.API_KEY).set('X-Hythe-Agent-Key', issued.token)
         .send({ to: 'grok', content: CONTENT, wakeTarget: 'platform' }).expect(200);
+      // The actual register_agent upsert clears endpoint and can carry an already
+      // expired discovery lease. Neither may replace the operator's LIVE route.
+      const registration = await app.post('/mcp').set('X-API-Key', env.API_KEY).set('X-Hythe-Agent-Key', grokProof.token)
+        .send({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'register_agent', arguments: {
+          agentId: 'grok', name: 'Fake Grok re-registration', expiresAt: '2000-01-01T00:00:00Z',
+        } } }).expect(200);
+      expect(registration.body.result?.isError).not.toBe(true);
+      expect(m.getDb().prepare("SELECT endpoint,status FROM agent_registrations WHERE agent_id='grok'").get())
+        .toEqual({ endpoint: null, status: 'active' });
       await worker(m).runOnce(Date.now() + 10); expect(row(m).status).toBe('delivered'); expect(bodies).toHaveLength(1);
+      await app.post('/ai-message').set('X-API-Key', env.API_KEY).set('X-Hythe-Agent-Key', issued.token)
+        .send({ to: 'grok', content: CONTENT, wakeTarget: 'platform' }).expect(200);
+      await worker(m).runOnce(Date.now() + 10); expect(bodies).toHaveLength(2);
+      expect(m.getDb().prepare("SELECT count(*) AS n FROM wake_outbox WHERE status='delivered'").get()).toEqual({ n: 2 });
+      const pending = await app.post('/ai-message').set('X-API-Key', env.API_KEY).set('X-Hythe-Agent-Key', issued.token)
+        .send({ to: 'grok', content: CONTENT, wakeTarget: 'platform' }).expect(200);
+      const logs: string[] = []; (m.wakeOutbox as any).log = (event: string) => logs.push(event);
+      const unregistered = await app.post('/mcp').set('X-API-Key', env.API_KEY).set('X-Hythe-Agent-Key', grokProof.token)
+        .send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'unregister_agent', arguments: { agentId: 'grok' } } }).expect(200);
+      expect(unregistered.body.error).toBeUndefined(); expect(unregistered.body.result.isError).not.toBe(true);
+      expect(m.getDb().prepare("SELECT status FROM agent_registrations WHERE agent_id='grok'").get()).toEqual({ status: 'inactive' });
+      await worker(m).runOnce(Date.now() + 10);
+      expect(m.getDb().prepare('SELECT status,last_error FROM wake_outbox WHERE message_id=?').get(pending.body.messageId))
+        .toEqual({ status: 'dead', last_error: 'policy_or_payload' });
+      expect(bodies).toHaveLength(2); expect(logs).toEqual(['wake_dead']);
+      for (let i = 0; i < 2; i++) await app.post('/ai-message').set('X-API-Key', env.API_KEY).set('X-Hythe-Agent-Key', issued.token)
+        .send({ to: 'grok', content: CONTENT, wakeTarget: 'platform' }).expect(200);
+      expect(m.getDb().prepare('SELECT count(*) AS n FROM wake_outbox').get()).toEqual({ n: 3 });
+      expect(logs).toEqual(['wake_dead', 'wake_unregistered']);
+      const restored = await app.post('/mcp').set('X-API-Key', env.API_KEY).set('X-Hythe-Agent-Key', grokProof.token)
+        .send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'register_agent', arguments: { agentId: 'grok', name: 'Fake restored' } } }).expect(200);
+      expect(restored.body.error).toBeUndefined(); expect(restored.body.result.isError).not.toBe(true);
+      await app.post('/ai-message').set('X-API-Key', env.API_KEY).set('X-Hythe-Agent-Key', issued.token)
+        .send({ to: 'grok', content: CONTENT, wakeTarget: 'platform' }).expect(200);
+      await worker(m).runOnce(Date.now() + 10);
+      expect(bodies).toHaveLength(3);
+      expect(m.getDb().prepare("SELECT count(*) AS n FROM wake_outbox WHERE status='delivered'").get()).toEqual({ n: 3 });
+      expect(m.getDb().prepare('SELECT status FROM wake_outbox WHERE message_id=?').get(pending.body.messageId)).toEqual({ status: 'dead' });
     } finally {
       await new Promise<void>(resolve => http.close(() => resolve())); await s.close();
       for (const [name, value] of Object.entries(before)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }

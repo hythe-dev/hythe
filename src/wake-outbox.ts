@@ -17,7 +17,7 @@ export interface WakePointer {
   messageId: string; from: string; messageType: string; priority: string;
   sentAt: string; idempotencyKey: string;
 }
-type WakeLog = (event: 'enqueue_failed' | 'worker_failed' | 'wake_dead') => void;
+type WakeLog = (event: 'enqueue_failed' | 'worker_failed' | 'wake_dead' | 'wake_unregistered') => void;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const ID = /^[A-Za-z0-9_.:-]{1,100}$/;
 export const WAKE_TTL_MS = 2 * 60 * 60_000; // Immutable in both modes; retries never refresh sentAt.
@@ -139,6 +139,7 @@ interface WakeRow {
 
 export class WakeOutbox {
   private notify?: () => void;
+  private nextRegistrationDiagnostic = 0;
   constructor(readonly db: Database.Database, readonly config: WakeConfig = { mode: 'off' },
       private readonly log: WakeLog = () => {}) {
     validateWakeConfig(config);
@@ -174,7 +175,11 @@ export class WakeOutbox {
     if (this.config.mode === 'off' || tenantId !== this.config.tenantId || endpoint !== this.config.endpoint) return false;
     const row = this.db.prepare(`SELECT endpoint,status,metadata_json FROM agent_registrations
       WHERE tenant_id=? AND agent_id='grok'`).get(tenantId) as any;
-    if (!row || row.status !== 'active' || row.endpoint !== endpoint) return false;
+    if (!row || row.status !== 'active') return false;
+    // LIVE authority is the operator's config pin, not an optional discovery
+    // endpoint or ephemeral registration lease overwritten by register_agent.
+    if (this.config.mode === 'live') return true;
+    if (row.endpoint !== endpoint) return false;
     try {
       const metadata = JSON.parse(row.metadata_json || '{}');
       const expiry = metadata.expiresAt ?? metadata.expires_at;
@@ -194,7 +199,15 @@ export class WakeOutbox {
         if (!m || !principal || principal.agentId !== m.from_agent ||
             !principal.scopes.includes('message:send') || !config.senders.includes(m.from_agent) ||
             !config.recipients.includes(m.to_agent) || m.to_agent !== 'grok' ||
-            context?.tenantId !== m.tenant_id || !this.registered(config.endpoint, m.tenant_id)) return;
+            context?.tenantId !== m.tenant_id || m.tenant_id !== config.tenantId) return;
+        if (!this.registered(config.endpoint, m.tenant_id)) {
+          if (config.mode === 'live' && Date.now() >= this.nextRegistrationDiagnostic) {
+            this.nextRegistrationDiagnostic = Date.now() + 60_000;
+            this.report('wake_unregistered');
+          }
+          return;
+        }
+        this.nextRegistrationDiagnostic = 0;
         // Explicit routing never grants task execution; receiver policy remains independent.
         const sentAt = new Date(m.created_at.includes('T') ? m.created_at : m.created_at.replace(' ', 'T') + 'Z').toISOString();
         const pointer: WakePointer = {
@@ -287,7 +300,8 @@ export class WakeOutbox {
           status = live || row.attempts < 5 ? 'pending' : 'dead'; error = 'ack_invalid';
         }
         else {
-          const retry = code === 408 || code >= 500;
+          // n8n returns 404 while its webhook is temporarily unregistered.
+          const retry = code === 408 || code >= 500 || (live && code === 404);
           status = retry && (live || row.attempts < 5) ? 'pending' : 'dead';
           error = retry ? 'http_transient' : 'http_permanent';
         }

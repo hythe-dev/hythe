@@ -153,11 +153,16 @@ the endpoint pin are rechecked before dispatch.
 - Pending rows wake at the earlier of retry eligibility or expiry. A currently
   processing row waits for its lease, avoiding an expired-row timer spin.
 
-Receiver artifacts for the next joint run: inactive export SHA-256
+Historical Round 4 joint artifacts: inactive export SHA-256
 `88e34719e26e5a33624cc01f259adc1c737a35866ba6a9db13d242aa0e47c93d`,
 Postgres schema SHA-256
 `c9aa20d3c5b3a44ae09f66f2e1622dbbf1e22b598bbc7505e170492469f6c7b2`.
-No workflow activation is required or authorized.
+No workflow activation is required or authorized. The next live-draft joint
+run instead pins inactive export
+`7cdb0b704f776b3f86a4bfd6c65fb8771c11c10f69affa423df08edb3901a060`
+and schema `f3dbf6ae731901af2757d7eee96c71789e2ee34eed0eb0375c544904547f6571`.
+Those newer artifacts need their own independent review and joint results;
+the historical Round 4 run is not evidence for them.
 
 **Storage failure tradeoff:** optional enqueue runs in a nested savepoint. If
 that insert fails, the send retains its message and emits only the constant
@@ -232,8 +237,10 @@ Tomas's separate merge/deploy/activation approval; credential rollout; exact bot
 dispatch authorization; sender/recipient policy; daily/hourly/thread budgets;
 normal-info batching and follow-up rules; storage-failure alert/recovery policy;
 snapshot/restore coordination with an active worker; and signed/authenticated
-receipts. Receiver pre-activation findings about outcome lock timeout,
-SECURITY DEFINER search path/TEMP privileges, and actual downstream deduplication
-remain open. None is waived by a
+receipts. Historical Round 4 receiver findings included outcome lock timeout
+and SECURITY DEFINER search path/TEMP privileges. The newer Round 5/live build
+reports address those findings, but independent verification must bind to its
+new pinned artifacts. Actual downstream idempotency and the remaining live
+policy/operational gates still require acceptance. None is waived by a
 passing local test. No production endpoint, n8n workflow, or agent adapter was
 created or activated here.

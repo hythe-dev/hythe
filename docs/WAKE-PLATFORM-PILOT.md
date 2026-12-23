@@ -33,8 +33,12 @@ separate signed receipts in HYTHE message
 `77f2f11e-9ef5-4983-bfaf-6785ea273acd` on December 23. This is agreement to
 build and test the draft, not authorization to operate it. Tests use synthetic
 keys and fake numeric-loopback receivers, including when exercising live code.
-The inactive receiver copy still needs its matching live-mode/signature update
-and an independently reviewed, pinned joint acceptance run.
+The matching inactive live-mode/signed-receipt receiver copy is now built at
+SHA-256 `7cdb0b704f776b3f86a4bfd6c65fb8771c11c10f69affa423df08edb3901a060`,
+with schema `f3dbf6ae731901af2757d7eee96c71789e2ee34eed0eb0375c544904547f6571`.
+Its build report records self-tests; independent final-head review and the fresh
+pinned joint acceptance run are still required. It routes only to fake adapters
+and must remain inactive during that joint test.
 
 ## Private route — deployment remains gated
 
@@ -89,6 +93,22 @@ using the request key. A retained test row cannot be dispatched through live
 mode, or vice versa: a mode mismatch becomes a terminal policy failure without
 HTTP. Changing the mode never upgrades previously queued pointers.
 
+Live delivery uses the endpoint pinned in operator configuration and requires
+an existing `grok` registration with `status: active` in the intended tenant.
+The registration's optional discovery endpoint and expiry metadata are not
+live routing authority: ordinary `register_agent` calls can clear or replace
+them. They cannot redirect or silently disable the pinned live route. TEST
+still requires its matching, unexpired discovery registration. An otherwise
+eligible live enqueue with a missing/inactive registration retains the mail
+and emits only `wake_unregistered`, at most once per minute during the incident;
+the diagnostic cannot fail the send. A status change to inactive still blocks
+the live wake, and the operator's queue endpoint pin is rechecked at dispatch.
+Unregistering `grok` while a row is pending makes that row terminal
+`policy_or_payload` with `wake_dead` and no HTTP call. Re-registration without
+an endpoint permits new eligible messages; it does not revive a terminal row
+or retroactively create wake rows for mail sent while unregistered. This keeps
+explicit unregister meaningful; pause/recovery policy remains operator-owned.
+
 A successful receipt must be HTTP 200 JSON, at most 2048 raw bytes, with
 `X-Hythe-Wake-Receipt-Signature: sha256=<64 lowercase hex characters>`, the
 HMAC-SHA256 of the **exact raw response bytes** under the distinct receipt key.
@@ -103,7 +123,7 @@ expiry. No body, response, signature, header, key or arbitrary error is logged.
 
 Keep existing test-mode behavior unchanged: five ordinary attempts and three
 429 deferrals, with delta-seconds headers only. For the new live pilot, retry
-transport errors, 408/5xx and invalid receipts until immutable pointer expiry,
+transport errors, 404/408/5xx and invalid receipts until immutable pointer expiry,
 with waits `1s, 5s, 30s, 120s, 300s` and then a 300-second cap. The lifetime
 is two hours; never refresh
 `sentAt`, payload bytes or idempotency key on retry. A valid Retry-After must
@@ -116,6 +136,10 @@ dispatch. Rate-limit rejections must not enter the receiver's
 accepted-ring loop budget. Terminal failures retain the mail and emit a
 constant `wake_dead` diagnostic for the operator's existing log/alert path.
 This adds no reconciliation scanner or automatic agent wake.
+
+The live-only 404 exception covers n8n's temporarily unregistered webhook
+during startup/restart or an inactive workflow. It never renews expiry. Other
+4xx statuses (apart from 408/429) remain terminal; TEST 404 stays terminal.
 
 Worker-storage failures are a separate incident budget: schedule/claim errors
 must be contained, retry at 1 second doubling to 60 seconds, and log at most
@@ -131,8 +155,12 @@ gracefully, and take a verified owner-only consistent SQLite backup using
 file alone while live WAL writers remain. Preserve the old image, container,
 configuration and backup through the acceptance window.
 
-The existing offline credential operator supports the following exact form,
-to be run only after separate provisioning approval with the database offline:
+Tomas's reported key-only approval covers the `claude-desktop-ws01` credential,
+not a service stop, deployment, request/receipt secrets, activation or real ring.
+No key is issued by this draft. The existing operator requires Hythe and every
+SQLite user stopped, so actual issuance must wait for the separately approved
+single maintenance/deploy window and its verified backup. It is not an online
+API. The exact proposed profile is:
 
 ```sh
 hythe-agent-auth issue \
@@ -140,15 +168,115 @@ hythe-agent-auth issue \
   --tenant-id default --agent-id claude-desktop-ws01 \
   --actor '<authorized-operator>' --create-principal \
   --scope agent:self --scope message:send --scope message:read \
+  --scope memory:read --scope memory:write \
+  --scope state:read --scope state:write \
   --secret-file '<new-private-client-key-file>'
 ```
 
-The key-file destination is create-only and owner-only; issuance JSON is
-metadata, not a token. Additional scopes needed by that client's existing
-workflows require an explicit operator-selected profile. Privately provision
-the client key-file and verify `/agent/whoami` for the exact identity before
-an approved canary. Do not promote the entire deployment to required mode or
-lock out legacy lanes as part of this pilot. No credential has been issued.
+Use `--create-principal` only after confirming the exact `default` /
+`claude-desktop-ws01` principal is still absent. The operator refuses this flag
+if it already exists. The key-file destination is create-only and owner-only;
+issuance JSON contains safe credential metadata, never the token or token hash.
+
+The profile is checked against `src/agent-auth/binder.ts`:
+
+| Scope | Client operations |
+| --- | --- |
+| `agent:self` | Register/unregister the exact lane, status and identity canary |
+| `message:send` | Send the lane's messages |
+| `message:read` | Inbox/detail/read/archive operations |
+| `memory:read` | Entity search, detail, current observations and graph reads |
+| `memory:write` | `create_entities`, `add_observations`, relations and ordinary memory writes |
+| `state:read` | `resume` |
+| `state:write` | `checkpoint`, begin/end session |
+
+`create_entities` and `add_observations` need no additional scope. No admin or
+wildcard is included. Base deployment/tenant authority remains required and is
+intersected with the per-agent scopes. Broader administrative tools would still
+be denied; this profile is not permission for them. Issuance creates a staged
+principal. Leave server and client in `observe`; do not promote or change other
+lanes to mixed/required as part of this pilot.
+
+### WS01 Desktop bridge loading and undo — instructions only
+
+The coordinator checked the non-secret Desktop launch metadata in message
+`81c44d92-03c0-4d64-85a1-402432a461cf`: it launches
+`wsl.exe -d Ubuntu-24.04 -e /usr/bin/env`, binds `HYTHE_AGENT_ID` and
+`HYTHE_EXPECTED_AGENT_ID` to `claude-desktop-ws01`, selects observe, then runs
+`/home/tomcat65/.claude/bin/start-hythe-mcp.sh`. This is a Linux bridge in WSL,
+so its key file belongs in WSL with POSIX ownership/mode, not a Windows path.
+
+Read-only static inspection on December 23 found:
+
+| Public artifact | Version / SHA-256 |
+| --- | --- |
+| WSL launcher, owner UID 1000, mode 0700 | `5feff67634aa03b1adf7464c2699e4a7377d356891d9b2a56caaca5ff4792048` |
+| Requested package | `@hythe/mcp@0.2.0` via `exec npx -y -p @hythe/mcp@0.2.0 hythe-mcp` |
+| Cached package directory | `/home/tomcat65/.npm/_npx/ac7c4c289ca659f7/node_modules/@hythe/mcp` |
+| Cached `package.json` | `55a8cf3f021abf466953d02e6bb74bb10471e55bb0b2f55ea891d538269f15fe` |
+| Cached `bin/engram-mcp.cjs` | `8f8062af07f7f7b11effc015da20a717b4479eb94df79a2a29b2f5ff7a89434c` |
+| Cached `mcp-stdio-http-bridge.cjs` | `d95eb5837cdb1899ec1c4e3dd5aff08dfa392d29593ca0e501ab5c5b9e0ca1b9` |
+
+The cached CLI and bridge exactly match repository source and support
+`HYTHE_AGENT_KEY_FILE`. This proves the launcher's requested cached version,
+not an attestation of a currently running Desktop process: no launcher or
+client was executed/restarted, and no runtime env/key file was opened. Recheck the
+installed package hashes and identity canary in the approved client window.
+The script unsets `API_KEY`, `ENGRAM_AGENT_ID` and `FROM`; it does not mention
+or unset `HYTHE_AGENT_KEY_FILE`. The outer Desktop `env -u` names still need
+confirmation; the script-only proposal below works after those outer unsets.
+
+The smallest proposed reversible edit is a pilot-only export in that WSL
+launcher **after** its current identity/unset steps and before its final exec:
+
+```sh
+if [[ "$agent_id" == 'claude-desktop-ws01' &&
+      "$expected_id" == 'claude-desktop-ws01' ]]; then
+  export HYTHE_AGENT_KEY_FILE='/home/tomcat65/.config/hythe/credentials/claude-desktop-ws01.key'
+fi
+```
+
+This is a proposal, not an applied patch. Keep the Desktop launch/config and
+other lanes unchanged. The destination must be a newly provisioned current-
+owner regular file at mode 0400/0600 under a protected WSL directory; issuance
+itself writes mode 0600. Preserve the existing base credential file mechanism.
+The key has not been read, transferred or created here.
+
+The installed bridge reads the referenced agent file **once at startup**,
+refuses symlinks/non-regular files/oversized or malformed credentials and a
+stat/open inode change, then retains the token in process memory. It sends it
+only via `X-Hythe-Agent-Key` alongside base authentication and attests
+`/agent/whoami` for the exact identity before reading MCP stdin. Never put the
+raw token in an env variable, URL, argument, config, packet or message; raw
+agent-key env variables are rejected. Leave client and server observe:
+selecting mixed/required on the client while the server is observe makes its
+attestation fail. An approved restart of only this connector/bridge (or its
+Desktop host if needed) is necessary to pick up a new file reference.
+
+Undo the client binding only in an approved client maintenance step: restore
+its previous file-referencing configuration, remove `HYTHE_AGENT_KEY_FILE`,
+keep the exact identity/base authentication and observe mode, then restart
+**only that bridge** to remove the cached credential from memory. Removing the
+file reference or file alone does not alter an already running bridge. Verify
+ordinary read/mail access without a wake selector. Legacy observe calls will
+not be credential-proven and cannot enqueue a pilot wake.
+
+Revoke during a separately approved offline window, after a verified backup:
+
+```sh
+hythe-agent-auth revoke \
+  --db /home/tomcat65/engram-prod/data/engram.db \
+  --tenant-id default --agent-id claude-desktop-ws01 \
+  --actor '<authorized-operator>' \
+  --credential-id '<exact-24-lowercase-hex-id-from-safe-issuance-or-status>'
+```
+
+Revoke requires that exact active credential and tenant/agent binding. It needs
+no raw token or secret-file argument and does not delete the principal. The
+operator's status command is offline too. Revoking the last active key before
+the client binding is removed/replaced intentionally breaks that proof-using
+client; invalid supplied proof never falls back to legacy. No issuance, client
+restart, server stop or revocation is executed by these instructions.
 
 ## Cutover packet template — commands not authorized or executed
 
@@ -239,3 +367,10 @@ operator packet must name the alert owner and explicit recovery action before
 activation. Receiver downstream idempotency and durable accepted/failed outcome
 semantics also require independent review; a signed receipt alone proves
 origin, not completion or exactly-once dispatch.
+
+Two additional pre-activation decisions remain explicit: unsigned permanent
+4xx responses other than the live 404 exception still end the row under the
+agreed policy, and a superseded message's existing pointer is not cancelled
+(both the original and replacement may ring). Neither behavior is changed by
+these blocker fixes. The operator/receiver review must settle their acceptable
+policy before activation; successful draft tests do not waive them.
