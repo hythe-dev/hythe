@@ -20,11 +20,12 @@
  *     or stdout `close`/`error`.
  *   - Handles stdout write errors and backpressure (`write() === false`) with a bounded drain
  *     timeout, returning 502/504 (`uncertain: true`) so the doorbell marks `unclear` and never resends.
- * - N3 + R3 (Serialized, instance-safe Unix socket recovery & ownership):
+ * - N3 + R3 + V6-3 + V6-4 (OS-backed kernel-`flock(2)` socket ownership):
  *   - Serializes stale-socket liveness probing, stale unlink, and atomic `bind` -> `chmod 0600`
- *     -> `linkSync` publication under an exclusive mode-0600 lock file (`O_CREAT|O_EXCL`) in the
- *     `0700` socket directory so concurrent stale starts can NEVER unlink another instance's
- *     newly live socket.
+ *     -> `linkSync` publication under a Linux kernel-released `flock(2)` guard inode
+ *     (`.${basename}.lock.flock`) paired with atomic `linkSync` metadata (`.${basename}.lock`)
+ *     so concurrent independent OS processes can NEVER race check-then-unlink and an alive
+ *     paused publisher can NEVER lose ownership (no timestamp/grace-period guessing).
  *   - Tracks `(dev, ino)` of its own created socket; `stop()` unlinks ONLY if `(dev, ino)` matches.
  * - N4 (Server-constructed canonical fixed ring line):
  *   - Builds notification text strictly from validated `messageId`/`sender` plus immutable
@@ -51,6 +52,11 @@ import {
   verifyRestrictedSessionProcess,
   type LaunchBindingRecord,
 } from './launch-binding.js';
+import {
+  acquireKernelFlock,
+  findOpenFileHolderPid,
+  type KernelFlockHandle,
+} from './os-lock.js';
 import { expandHomePath } from './secrets.js';
 import { loadAndVerifyTrialLaneBundle, TRIAL_CHANNEL_SERVER_NAME } from './trial-enforcement.js';
 import type { TrialBundlePaths } from './types.js';
@@ -82,8 +88,8 @@ export interface ClaudeChannelServerOptions {
   writeTimeoutMs?: number;
   /** Optional test hook invoked immediately after stale liveness probe inside the lock (for R3 concurrency tests). */
   afterLivenessProbeHook?: () => Promise<void> | void;
-  /** Optional grace window in ms before an unreadable/empty socket publish lock may be recovered as abandoned (default: 1500ms — V5-2). */
-  incompleteLockGraceMs?: number;
+  /** Optional wait timeout in ms when waiting for another live process to release the socket publish lock (default: 4000ms). */
+  socketLockTimeoutMs?: number;
 }
 
 export interface ChannelStatusPayload {
@@ -165,19 +171,30 @@ async function probeUnixSocketLiveness(
 }
 
 /**
- * Crash-safe exclusive per-socket publication lock (`tmp` + `fsync` + atomic `linkSync`)
- * that serializes stale-socket liveness probing, stale unlink, and atomic `linkSync`
- * publication so two concurrent starters can NEVER race and unlink a newly live socket (R3)
- * AND a crash during lock creation can NEVER permanently block later starts (V5-2).
+ * OS-backed crash-safe exclusive per-socket publication lock (V5-2 + V6-3 + V6-4):
+ * - Coordinates ALL inspection, stale recovery, atomic `linkSync` metadata publication,
+ *   socket probing/binding, and lock release under a Linux kernel-released `flock(2)` guard
+ *   inode (`${lockPath}.flock`, persistent mode `0600`, never unlinked).
+ * - Never treats a file timestamp/grace period as proof of death (V6-3):
+ *   - While any live process holds the kernel `flock`, contenders wait cleanly (never stealing).
+ *   - If an external/legacy incomplete lock exists without `flock`, inspects `/proc/<pid>/fd/*`
+ *     (`findOpenFileHolderPid`) and refuses to touch it if ANY live same-UID process holds that
+ *     inode open; recovers immediately ONLY if zero live processes hold it open (e.g. `SIGKILL`ed).
+ * - Because recovery, publication, and release are strictly serialized by kernel `LOCK_EX`,
+ *   independent OS processes can NEVER race check-then-unlink against a concurrent replacement (V6-4).
  */
-async function withExclusiveSocketPublishLock<T>(
+export async function withExclusiveSocketPublishLock<T>(
   lockPath: string,
   fn: () => Promise<T>,
-  opts: { timeoutMs?: number; incompleteLockGraceMs?: number } = {},
+  opts: {
+    timeoutMs?: number;
+    fsOps?: { writeFileSync?: typeof fs.writeFileSync; fsyncSync?: typeof fs.fsyncSync };
+  } = {},
 ): Promise<T> {
-  const timeoutMs = opts.timeoutMs ?? 4_000;
-  const incompleteLockGraceMs = Math.max(50, opts.incompleteLockGraceMs ?? 1_500);
-  const dir = path.dirname(lockPath);
+  const timeoutMs = Math.max(50, opts.timeoutMs ?? 4_000);
+  const resolvedLockPath = path.resolve(lockPath);
+  const flockGuardPath = `${resolvedLockPath}.flock`;
+  const dir = path.dirname(resolvedLockPath);
   const myUid = typeof process.getuid === 'function' ? process.getuid() : -1;
 
   const selfProc = readProcInfo(process.pid);
@@ -188,7 +205,10 @@ async function withExclusiveSocketPublishLock<T>(
       createdAt: Date.now(),
     }) + '\n';
 
-  // 1. Write & fsync complete owner JSON into a private temp file BEFORE linking to lockPath (V5-2).
+  const writeFn = opts.fsOps?.writeFileSync ?? fs.writeFileSync;
+  const fsyncFn = opts.fsOps?.fsyncSync ?? fs.fsyncSync;
+
+  // 1. Write & fsync complete owner JSON into a private temp file BEFORE acquiring kernel flock (V5-2).
   const tmpLockPath = path.join(
     dir,
     `.sock-locktmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`,
@@ -201,8 +221,8 @@ async function withExclusiveSocketPublishLock<T>(
       fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
       0o600,
     );
-    fs.writeFileSync(fd, lockPayload, 'utf8');
-    fs.fsyncSync(fd);
+    writeFn(fd, lockPayload, 'utf8');
+    fsyncFn(fd);
     fs.closeSync(fd);
     fd = null;
     fs.chmodSync(tmpLockPath, 0o600);
@@ -224,117 +244,100 @@ async function withExclusiveSocketPublishLock<T>(
     throw err;
   }
 
-  const deadline = Date.now() + Math.max(timeoutMs, incompleteLockGraceMs + 500);
+  const deadline = Date.now() + timeoutMs;
+  let kernelLock: KernelFlockHandle | null = null;
   let ownedLockInode: { dev: number; ino: number } | null = null;
-  let observedIncomplete: {
-    dev: number;
-    ino: number;
-    size: number;
-    mtimeMs: number;
-    firstSeenAt: number;
-  } | null = null;
 
   try {
     while (Date.now() < deadline) {
+      const candidateKernelLock = acquireKernelFlock(flockGuardPath, { nonBlocking: true });
+      if (!candidateKernelLock) {
+        // Another live OS process holds the kernel flock -> wait cleanly, NEVER steal!
+        await new Promise((r) => setTimeout(r, 20));
+        continue;
+      }
+
+      // Holding kernel LOCK_EX: inspect/recover/publish atomically under kernel exclusion (V6-4).
+      let acquired = false;
+      let externalHolderAlive = false;
       try {
-        fs.linkSync(tmpLockPath, lockPath);
-        ownedLockInode = tmpInode;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            fs.linkSync(tmpLockPath, resolvedLockPath);
+            ownedLockInode = tmpInode;
+            kernelLock = candidateKernelLock;
+            acquired = true;
+            break;
+          } catch (err) {
+            const e = err as NodeJS.ErrnoException;
+            if (e.code !== 'EEXIST') throw err;
+          }
+
+          let st: fs.Stats;
+          try {
+            st = fs.lstatSync(resolvedLockPath);
+          } catch (err) {
+            const e = err as NodeJS.ErrnoException;
+            if (e.code === 'ENOENT') continue;
+            throw err;
+          }
+          if (!st.isFile() || st.isSymbolicLink() || (myUid !== -1 && st.uid !== myUid)) {
+            throw new Error(`Unsafe socket publish lock path: ${resolvedLockPath}`);
+          }
+
+          let parsedValid = false;
+          let holderPid = -1;
+          let holderTicks = '';
+          try {
+            const raw = fs.readFileSync(resolvedLockPath, 'utf8');
+            if (raw.trim().length > 0) {
+              const parsed = JSON.parse(raw) as { pid?: unknown; startTimeTicks?: unknown };
+              if (typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+                holderPid = parsed.pid;
+                holderTicks = typeof parsed.startTimeTicks === 'string' ? parsed.startTimeTicks : '';
+                parsedValid = true;
+              }
+            }
+          } catch {
+            parsedValid = false;
+          }
+
+          if (parsedValid) {
+            const holder = readProcInfo(holderPid);
+            const holderDead = !holder || (holderTicks && holder.startTimeTicks !== holderTicks);
+            if (!holderDead) {
+              externalHolderAlive = true;
+              break;
+            }
+            // Confirmed dead/reused PID while holding kernel LOCK_EX -> safe serialized unlink.
+            fs.unlinkSync(resolvedLockPath);
+            continue;
+          }
+
+          // External/legacy incomplete lock (without flock): NEVER use timestamp/grace as proof of death (V6-3)!
+          const openHolderPid = findOpenFileHolderPid(st.dev, st.ino);
+          if (openHolderPid !== null) {
+            externalHolderAlive = true;
+            break;
+          }
+
+          // Proven abandoned (no kernel flock AND no live process holds inode open) -> safe serialized unlink.
+          fs.unlinkSync(resolvedLockPath);
+        }
+      } catch (err) {
+        candidateKernelLock.release();
+        throw err;
+      }
+
+      if (acquired) {
         break;
-      } catch (err) {
-        const e = err as NodeJS.ErrnoException;
-        if (e.code !== 'EEXIST') throw err;
       }
 
-      try {
-        const st = fs.lstatSync(lockPath);
-        if (!st.isFile() || st.isSymbolicLink() || (myUid !== -1 && st.uid !== myUid)) {
-          throw new Error(`Unsafe socket publish lock path: ${lockPath}`);
-        }
-
-        let parsedValid = false;
-        let holderPid = -1;
-        let holderTicks = '';
-        try {
-          const raw = fs.readFileSync(lockPath, 'utf8');
-          if (raw.trim().length > 0) {
-            const parsed = JSON.parse(raw) as { pid?: unknown; startTimeTicks?: unknown };
-            if (typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) {
-              holderPid = parsed.pid;
-              holderTicks = typeof parsed.startTimeTicks === 'string' ? parsed.startTimeTicks : '';
-              parsedValid = true;
-            }
-          }
-        } catch {
-          parsedValid = false;
-        }
-
-        if (parsedValid) {
-          observedIncomplete = null;
-          const holder = readProcInfo(holderPid);
-          const holderDead = !holder || (holderTicks && holder.startTimeTicks !== holderTicks);
-          if (holderDead) {
-            const recheck = fs.lstatSync(lockPath);
-            if (recheck.dev === st.dev && recheck.ino === st.ino) {
-              try {
-                fs.unlinkSync(lockPath);
-              } catch {
-                // another waiter cleaned it
-              }
-              continue;
-            }
-          }
-        } else {
-          // Incomplete/unreadable lock: NEVER steal immediately; wait across incompleteLockGraceMs.
-          const now = Date.now();
-          if (
-            !observedIncomplete ||
-            observedIncomplete.dev !== st.dev ||
-            observedIncomplete.ino !== st.ino ||
-            observedIncomplete.size !== st.size ||
-            observedIncomplete.mtimeMs !== st.mtimeMs
-          ) {
-            observedIncomplete = {
-              dev: st.dev,
-              ino: st.ino,
-              size: st.size,
-              mtimeMs: st.mtimeMs,
-              firstSeenAt: now,
-            };
-          }
-          const fileAgeMs = Math.max(now - st.mtimeMs, now - observedIncomplete.firstSeenAt);
-          if (
-            now - observedIncomplete.firstSeenAt >= incompleteLockGraceMs &&
-            fileAgeMs >= incompleteLockGraceMs
-          ) {
-            const recheck = fs.lstatSync(lockPath);
-            if (
-              recheck.dev === st.dev &&
-              recheck.ino === st.ino &&
-              recheck.size === st.size &&
-              recheck.mtimeMs === st.mtimeMs
-            ) {
-              try {
-                fs.unlinkSync(lockPath);
-              } catch {
-                // cleaned concurrently
-              }
-              observedIncomplete = null;
-              continue;
-            }
-          }
-        }
-      } catch (err) {
-        const e = err as NodeJS.ErrnoException;
-        if (e.code === 'ENOENT') {
-          observedIncomplete = null;
-          continue;
-        }
-        if (err instanceof Error && err.message.startsWith('Unsafe socket publish lock path')) {
-          throw err;
-        }
+      // Release kernel flock before waiting for live external holder to finish!
+      candidateKernelLock.release();
+      if (externalHolderAlive) {
+        await new Promise((r) => setTimeout(r, 20));
       }
-
-      await new Promise((r) => setTimeout(r, 20));
     }
   } finally {
     try {
@@ -344,20 +347,23 @@ async function withExclusiveSocketPublishLock<T>(
     }
   }
 
-  if (!ownedLockInode) {
-    throw new Error(`Timed out acquiring exclusive socket publish lock: ${lockPath}`);
+  if (!ownedLockInode || !kernelLock) {
+    throw new Error(`Timed out acquiring exclusive socket publish lock: ${resolvedLockPath}`);
   }
 
   try {
     return await fn();
   } finally {
     try {
-      const st = fs.lstatSync(lockPath);
+      // Unlink our metadata ONLY while still holding kernel LOCK_EX (V6-4).
+      const st = fs.lstatSync(resolvedLockPath);
       if (st.dev === ownedLockInode.dev && st.ino === ownedLockInode.ino) {
-        fs.unlinkSync(lockPath);
+        fs.unlinkSync(resolvedLockPath);
       }
     } catch {
       // ignore
+    } finally {
+      kernelLock.release();
     }
   }
 }
@@ -584,7 +590,7 @@ export class ClaudeChannelMcpServer {
       const createdStat = fs.lstatSync(this.opts.socketPath);
       this.ownedSocketInode = { dev: createdStat.dev, ino: createdStat.ino };
       },
-      { incompleteLockGraceMs: this.opts.incompleteLockGraceMs },
+      { timeoutMs: this.opts.socketLockTimeoutMs },
     );
 
     // 4. Bind MCP stdio transport + EOF/close/error revocation handlers (N2).
@@ -1155,10 +1161,10 @@ async function runCli(): Promise<void> {
     writeTimeoutRaw && Number.isFinite(Number(writeTimeoutRaw))
       ? Math.max(50, Number(writeTimeoutRaw))
       : undefined;
-  const incompleteLockGraceRaw = process.env.HYTHE_CHANNEL_INCOMPLETE_LOCK_GRACE_MS;
-  const incompleteLockGraceMs =
-    incompleteLockGraceRaw && Number.isFinite(Number(incompleteLockGraceRaw))
-      ? Math.max(50, Number(incompleteLockGraceRaw))
+  const socketLockTimeoutRaw = process.env.HYTHE_CHANNEL_SOCKET_LOCK_TIMEOUT_MS;
+  const socketLockTimeoutMs =
+    socketLockTimeoutRaw && Number.isFinite(Number(socketLockTimeoutRaw))
+      ? Math.max(50, Number(socketLockTimeoutRaw))
       : undefined;
 
   const server = new ClaudeChannelMcpServer({
@@ -1170,7 +1176,7 @@ async function runCli(): Promise<void> {
     trialBundle: { settingsFile, mcpConfigFile, launchScriptFile },
     isBusy: busyFlagFile ? () => fs.existsSync(busyFlagFile) : undefined,
     writeTimeoutMs,
-    incompleteLockGraceMs,
+    socketLockTimeoutMs,
   });
 
   const shutdown = async () => {

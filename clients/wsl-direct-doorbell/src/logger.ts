@@ -27,6 +27,7 @@ const ALLOWED_META_KEYS = new Set([
   'pendingCount',
   'bufferedCount',
   'source',
+  'stage',
   'code',
   'status',
   'count',

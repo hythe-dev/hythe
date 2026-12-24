@@ -25,6 +25,7 @@ export class MockHytheServers {
     this.failNextGetMessageDetailCount = 0;
     this.failNextReconcileCount = 0;
     this.failNextWhoAmICount = 0;
+    this.customMcpToolHandler = null;
     this.wsServer = null;
     this.wsHttpServer = null;
     this.mcpHttpServer = null;
@@ -161,6 +162,15 @@ export class MockHytheServers {
             agentIdHeader: req.headers['x-hythe-agent-id'],
           },
         });
+
+        if (this.customMcpToolHandler) {
+          const custom = await this.customMcpToolHandler({ toolName, args, rpc });
+          if (custom) {
+            res.writeHead(custom.statusCode ?? 200, { 'Content-Type': 'application/json' });
+            res.end(typeof custom.body === 'string' ? custom.body : JSON.stringify(custom.body));
+            return;
+          }
+        }
 
         let payload;
         if (toolName === 'get_message_detail') {

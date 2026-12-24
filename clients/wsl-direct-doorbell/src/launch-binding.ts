@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { withKernelFlockSync } from './os-lock.js';
 import { verifyRestrictedSessionArgv } from './trial-enforcement.js';
 
 /**
@@ -376,42 +377,67 @@ export function readLaunchBindingRecord(
   return { ok: true, record: r as unknown as LaunchBindingRecord };
 }
 
+function bindingRecordFlockPath(resolvedFilePath: string): string {
+  return `${resolvedFilePath}.flock`;
+}
+
 /**
  * Removes `filePath` ONLY if it still points to `ownedInode` (`dev`, `ino`) AND
- * (if readable) carries `expectedLaunchId`, so a replacement launch's record is NEVER removed (V5-5).
+ * (if readable) carries `expectedLaunchId`, serialized under a kernel `flock(2)` on
+ * `${filePath}.flock` so a concurrent replacement launch calling `writeLaunchBindingRecordAtomic`
+ * CANNOT publish between the final identity check and `unlinkSync` (V5-5 + V6-4).
  */
 export function removeOwnedBindingRecordIfMatching(
   filePath: string,
   expectedLaunchId: string,
   ownedInode: FileInodeIdentity | null,
+  opts: {
+    /** Optional deterministic test hook invoked AFTER identity check and BEFORE unlinkSync while kernel flock is held (V6-4). */
+    afterCheckBeforeUnlinkHook?: () => void;
+    /** Internal flag when caller already holds `${resolved}.flock`. */
+    _alreadyHoldingFlock?: boolean;
+  } = {},
 ): void {
   const resolved = path.resolve(filePath);
-  try {
-    const st = fs.lstatSync(resolved);
-    if (!st.isFile() || st.isSymbolicLink()) return;
-    if (ownedInode && (st.dev !== ownedInode.dev || st.ino !== ownedInode.ino)) {
-      return; // replaced by a different launch!
+  const runBody = (): void => {
+    try {
+      const st = fs.lstatSync(resolved);
+      if (!st.isFile() || st.isSymbolicLink()) return;
+      if (ownedInode && (st.dev !== ownedInode.dev || st.ino !== ownedInode.ino)) {
+        return; // replaced by a different launch!
+      }
+      const current = readLaunchBindingRecord(resolved);
+      if (current.ok && current.record.launchId !== expectedLaunchId) {
+        return; // belongs to a different launch!
+      }
+      if (opts.afterCheckBeforeUnlinkHook) {
+        opts.afterCheckBeforeUnlinkHook();
+      }
+      fs.unlinkSync(resolved);
+    } catch {
+      // already removed
     }
-    const current = readLaunchBindingRecord(resolved);
-    if (current.ok && current.record.launchId !== expectedLaunchId) {
-      return; // belongs to a different launch!
-    }
-    // Re-verify inode right before unlink
-    const st2 = fs.lstatSync(resolved);
-    if (ownedInode && (st2.dev !== ownedInode.dev || st2.ino !== ownedInode.ino)) {
-      return;
-    }
-    fs.unlinkSync(resolved);
-  } catch {
-    // already removed
+  };
+
+  if (opts._alreadyHoldingFlock) {
+    runBody();
+    return;
   }
+
+  // If the file does not exist at all, avoid creating a guard inode unnecessarily.
+  if (!fs.existsSync(resolved)) {
+    return;
+  }
+
+  withKernelFlockSync(bindingRecordFlockPath(resolved), runBody);
 }
 
 /**
- * Atomically writes a mode-`0600` launch binding record (`tmp` + `fsync` + `chmod 0600` + `rename`),
- * returning the published `(dev, ino)`.
- * On ANY failure — including a post-rename error (V5-5) — removes ONLY this launch's temp file
- * or published inode (never touching a replacement launch's record!).
+ * Atomically writes a mode-`0600` launch binding record (`tmp` + `fsync` + `chmod 0600` + `rename`)
+ * serialized under a kernel `flock(2)` on `${filePath}.flock`, returning the published `(dev, ino)`
+ * (R1 + V5-5 + V6-4).
+ * On ANY failure — including a post-rename error — removes ONLY this launch's temp file or
+ * published inode while STILL holding the kernel flock (never racing a replacement launch!).
  */
 export function writeLaunchBindingRecordAtomic(
   filePath: string,
@@ -430,9 +456,9 @@ export function writeLaunchBindingRecordAtomic(
 
   const tmpPath = `${resolved}.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
   let fd: number | null = null;
-  let renamed = false;
   let ownInode: FileInodeIdentity | null = null;
 
+  // 1. Prepare and fsync private temp file BEFORE acquiring publication flock.
   try {
     fd = fs.openSync(
       tmpPath,
@@ -448,13 +474,6 @@ export function writeLaunchBindingRecordAtomic(
     fs.chmodSync(tmpPath, 0o600);
     const tmpStat = fs.lstatSync(tmpPath);
     ownInode = { dev: tmpStat.dev, ino: tmpStat.ino };
-
-    renameFn(tmpPath, resolved);
-    renamed = true;
-
-    // Final permission confirmation (if this throws, catch cleans ONLY ownInode — V5-5!).
-    chmodFn(resolved, 0o600);
-    return ownInode;
   } catch (err) {
     if (fd !== null) {
       try {
@@ -463,18 +482,42 @@ export function writeLaunchBindingRecordAtomic(
         // ignore close error during cleanup
       }
     }
-    if (!renamed) {
-      try {
-        if (fs.existsSync(tmpPath)) {
-          fs.unlinkSync(tmpPath);
-        }
-      } catch {
-        // ignore temp cleanup error
+    try {
+      if (fs.existsSync(tmpPath)) {
+        fs.unlinkSync(tmpPath);
       }
-    } else if (ownInode) {
-      // V5-5: Post-rename failure -> remove ONLY the exact inode published by THIS launch.
-      removeOwnedBindingRecordIfMatching(resolved, record.launchId, ownInode);
+    } catch {
+      // ignore temp cleanup error
     }
     throw err;
   }
+
+  // 2. Serialize rename + final chmod + post-rename failure cleanup under kernel flock (V6-4).
+  return withKernelFlockSync(bindingRecordFlockPath(resolved), () => {
+    let renamed = false;
+    try {
+      renameFn(tmpPath, resolved);
+      renamed = true;
+
+      // Final permission confirmation (if this throws, catch cleans ONLY ownInode while still holding flock!).
+      chmodFn(resolved, 0o600);
+      return ownInode!;
+    } catch (err) {
+      if (!renamed) {
+        try {
+          if (fs.existsSync(tmpPath)) {
+            fs.unlinkSync(tmpPath);
+          }
+        } catch {
+          // ignore temp cleanup error
+        }
+      } else if (ownInode) {
+        // V5-5 + V6-4: Post-rename failure -> remove ONLY ownInode while still holding kernel flock.
+        removeOwnedBindingRecordIfMatching(resolved, record.launchId, ownInode, {
+          _alreadyHoldingFlock: true,
+        });
+      }
+      throw err;
+    }
+  });
 }

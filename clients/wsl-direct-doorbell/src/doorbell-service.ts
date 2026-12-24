@@ -42,8 +42,6 @@ export interface DirectDoorbellHooks {
   afterMarkInProgressHook?: (laneId: string, messageId: string) => Promise<void> | void;
   /** Optional test hook invoked immediately AFTER `awaiting_reply` is fsync'd. */
   afterMarkAwaitingReplyHook?: (laneId: string, messageId: string) => Promise<void> | void;
-  /** Optional grace period (ms) for recovering abandoned incomplete lock files in isolated crash tests (V5-2). */
-  incompleteLockGraceMs?: number;
 }
 
 /**
@@ -88,9 +86,7 @@ export class DirectDoorbellService {
     this.logger = logger ?? new StructuredLogger({ logFile: cfg.logFile });
     this.nowFn = hooks?.nowFn ?? (() => Date.now());
     this.hooks = hooks ?? {};
-    this.instanceLock = new ServiceInstanceLock(cfg.dedupeFile, {
-      incompleteLockGraceMs: hooks?.incompleteLockGraceMs,
-    });
+    this.instanceLock = new ServiceInstanceLock(cfg.dedupeFile);
     this.rateLimiter = new LaneRateLimiter(cfg.maxRingsPerHourPerLane, cfg.rateLimitWindowMs);
     this.httpClient = new HytheHttpClient(cfg.hytheHttpUrl, cfg.httpTimeoutMs);
   }
@@ -475,12 +471,13 @@ export class DirectDoorbellService {
     }
 
     rt.inFlightIds.add(messageId);
+    let lookupStage: 'metadata_fetch' | 'prior_reply_lookup' = 'metadata_fetch';
     try {
       const tenantHint = eventTenantId ?? rt.verifiedTenantId;
       const meta = await this.httpClient.getMessageMetadata(rt.auth, messageId, tenantHint);
-      this.clearMetadataRetry(rt, messageId);
 
       if (!meta) {
+        this.clearMetadataRetry(rt, messageId);
         rt.inFlightIds.delete(messageId);
         this.logger.warn('ring_rejected', {
           laneId,
@@ -493,6 +490,7 @@ export class DirectDoorbellService {
 
       const decision = evaluateRingGate(this.cfg, rt.lane, meta, this.nowFn());
       if (!decision.allowed || !decision.sender) {
+        this.clearMetadataRetry(rt, messageId);
         rt.inFlightIds.delete(messageId);
         this.logger.info('ring_rejected', {
           tenantId: meta.tenantId ?? undefined,
@@ -507,11 +505,13 @@ export class DirectDoorbellService {
         return;
       }
 
-      // V5-1: Before dispatching a freshness catch-up candidate with no local delivery history,
-      // check Hythe for trustworthy completion evidence (a credential-attributed reply from this
-      // lane to the original sender citing the exact task messageId). Never treat `readAt`,
-      // asserted replies, or replies citing another task as completion proof.
+      // V5-1 + V6-1 + V6-2: Before dispatching a freshness catch-up candidate with no local
+      // delivery history, check Hythe for trustworthy completion evidence (credential-attributed
+      // reply from this lane to the original sender citing the exact task messageId).
+      // Preserve retry budget across metadata fetch + prior-reply lookup (V6-2), and NEVER
+      // treat an indeterminate/error/truncated lookup as `not_replied` (V6-1).
       if (source === 'catchup') {
+        lookupStage = 'prior_reply_lookup';
         const sentAtMs = parseHytheTimestampMs(meta.timestamp) ?? this.nowFn();
         const sinceIso = new Date(sentAtMs - 5_000).toISOString();
         const priorReply = await this.httpClient.checkLaneReplyCitingMessage(
@@ -522,7 +522,8 @@ export class DirectDoorbellService {
           sinceIso,
           { maxPages: this.cfg.maxReplySearchPages },
         );
-        if (priorReply.replied && priorReply.replyMessageId) {
+        if (priorReply.status === 'replied' && priorReply.replyMessageId) {
+          this.clearMetadataRetry(rt, messageId);
           dedupe.markAlreadyReplied(
             this.cfg.tenantId,
             laneId,
@@ -546,8 +547,13 @@ export class DirectDoorbellService {
           });
           return;
         }
+        if (priorReply.status !== 'not_replied') {
+          throw new Error(`prior_reply_lookup_indeterminate:${priorReply.reason ?? 'unknown'}`);
+        }
       }
 
+      // Terminal success for metadata + prior-reply decision -> clear retry budget now (V6-2).
+      this.clearMetadataRetry(rt, messageId);
       const line = formatRingLine(rt.lane, meta.messageId, decision.sender);
       rt.pending.push({
         messageId: meta.messageId,
@@ -573,39 +579,49 @@ export class DirectDoorbellService {
 
       this.kickLaneQueue(rt);
     } catch (err) {
-      // M1: Retain messageId and retry with bounded backoff until delivered, rejected by gate,
-      // too old, or maxMetadataFetchRetries exhausted (logging `ring_metadata_fetch_gave_up`).
+      // M1 + V6-1 + V6-2: Retain messageId with preserved attempts & firstSeenAt across the
+      // combined metadata-plus-prior-reply decision; retry with bounded exponential backoff
+      // until resolved, rejected, expired, or maxMetadataFetchRetries exhausted.
       const now = this.nowFn();
       const prev = rt.metadataRetries.get(messageId);
       const attempts = (prev?.attempts ?? 0) + 1;
       const firstSeenAt = prev?.firstSeenAt ?? now;
+      const errMsg = err instanceof Error ? err.message : 'fetch_error';
+
+      const expired = now - firstSeenAt > this.cfg.maxMessageAgeMs;
+      const exhausted = this.stopped || expired || attempts > this.cfg.maxMetadataFetchRetries;
+      const delayMs = exhausted
+        ? 0
+        : Math.min(
+            this.cfg.metadataRetryBaseMs * 2 ** (attempts - 1),
+            this.cfg.metadataRetryMaxMs,
+          );
 
       this.logger.warn('ring_metadata_fetch_failed', {
         laneId,
         messageId,
         source,
+        stage: lookupStage,
         attempt: attempts,
-        error: err instanceof Error ? err.message : 'fetch_error',
+        delayMs,
+        error: errMsg,
       });
 
-      const expired = now - firstSeenAt > this.cfg.maxMessageAgeMs;
-      if (this.stopped || expired || attempts > this.cfg.maxMetadataFetchRetries) {
+      if (exhausted) {
         this.clearMetadataRetry(rt, messageId);
         rt.inFlightIds.delete(messageId);
         this.logger.error('ring_metadata_fetch_gave_up', {
           laneId,
           messageId,
           source,
+          stage: lookupStage,
           attempt: attempts,
           reason: expired ? 'metadata_retry_expired' : 'max_metadata_retries_exceeded',
+          error: errMsg,
         });
         return;
       }
 
-      const delayMs = Math.min(
-        this.cfg.metadataRetryBaseMs * 2 ** (attempts - 1),
-        this.cfg.metadataRetryMaxMs,
-      );
       if (prev?.timer) clearTimeout(prev.timer);
       const timer = setTimeout(() => {
         const cur = rt.metadataRetries.get(messageId);

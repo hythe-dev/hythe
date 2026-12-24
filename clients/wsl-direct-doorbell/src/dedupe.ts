@@ -2,6 +2,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { readProcInfo, type FileInodeIdentity } from './launch-binding.js';
+import {
+  acquireKernelFlock,
+  findOpenFileHolderPid,
+  type KernelFlockHandle,
+} from './os-lock.js';
 import type { DedupeRecord, DedupeStatus } from './types.js';
 
 interface DedupeFileFormat {
@@ -11,65 +16,69 @@ interface DedupeFileFormat {
 
 export const DEFAULT_DEDUPE_MAX_ENTRIES = 10_000;
 export const DEFAULT_DEDUPE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
-export const DEFAULT_INCOMPLETE_LOCK_GRACE_MS = 1_500;
 
 export interface ServiceInstanceLockOptions {
-  /** Grace window before an unreadable/empty lock file may be treated as abandoned (default: 1500ms). */
-  incompleteLockGraceMs?: number;
-  /** Optional wait budget in ms when waiting for a competing live starter to finish publishing an incomplete lock (default: 2000ms). */
-  acquireWaitMs?: number;
   /** Optional fs overrides for injected write/fsync failure tests. */
   fsOps?: {
     writeFileSync?: typeof fs.writeFileSync;
     fsyncSync?: typeof fs.fsyncSync;
   };
+  /** Optional test hook invoked after acquiring kernel flock and before publishing metadata (V6-3/V6-4). */
+  afterKernelLockHook?: () => void;
 }
 
 /**
- * Crash-safe exclusive single-instance service lock (`${dedupeFile}.lock`, mode `0600`)
- * acquired BEFORE loading `DurableDedupeStore` (M3 + V5-2).
+ * OS-backed crash-safe exclusive single-instance service lock (`${dedupeFile}.lock`, mode `0600`)
+ * acquired BEFORE loading `DurableDedupeStore` (M3 + V5-2 + V6-3 + V6-4).
  *
- * Crash-safe atomic publication protocol (V5-2):
- * 1. Writes the COMPLETE owner JSON `{ pid, startTimeTicks, createdAt }` to a unique private
- *    temp file (`O_CREAT|O_EXCL`, mode `0600`), calls `fsyncSync`, and closes `fd`.
- * 2. Publishes atomically via `fs.linkSync(tmpPath, lockPath)` (POSIX atomic, fails `EEXIST`
- *    if already present) and unlinks `tmpPath` in `finally` — eliminating any window where our
- *    own lock exists empty or partially written!
- * 3. If an external/crashed process left an unreadable/0-byte lock file behind:
- *    - NEVER deletes it immediately (a competing live starter might still be writing it).
- *    - Waits across `incompleteLockGraceMs`; ONLY if `(dev, ino, size, mtimeMs)` remain
- *      unchanged and unreadable past the grace window AND owned by current UID does it
- *      unlink that exact `(dev, ino)` as abandoned.
- * 4. If a complete valid lock file exists with a live `(pid, startTimeTicks)`, refuses immediately.
- * 5. `release()` unlinks ONLY the exact `(dev, ino)` created by this instance.
+ * Unified Kernel-`flock(2)` Ownership Protocol (V6-3 + V6-4):
+ * 1. Writes complete owner JSON `{ pid, startTimeTicks, createdAt }` to a unique private temp
+ *    file (`O_CREAT|O_EXCL`, mode `0600`), calls `fsyncSync`, and closes `fd` (cleaning up on I/O errors).
+ * 2. Acquires a long-lived Linux kernel `LOCK_EX | LOCK_NB` `flock(2)` on the persistent
+ *    non-unlinked guard inode `${dedupeFile}.lock.flock`:
+ *    - If held (`EWOULDBLOCK`): refuses immediately (`Another doorbell service instance is already running`).
+ *      Even if the holder is paused indefinitely before writing metadata, kernel `flock` guarantees it
+ *      NEVER loses ownership (no timestamp/grace-period guessing — V6-3).
+ *    - Because `LOCK_EX` is held across stale inspection, stale unlink, atomic `linkSync` publication,
+ *      AND `release()`, independent OS processes are strictly serialized and can NEVER race check-then-unlink
+ *      to remove a concurrent replacement (V6-4).
+ *    - On process crash (`SIGKILL` / exit), the Linux kernel releases `LOCK_EX` automatically.
+ * 3. If an external/legacy `${dedupeFile}.lock` exists while no process holds our kernel `flock`:
+ *    - Valid JSON with alive `(pid, startTimeTicks)` -> refuses immediately.
+ *    - Valid JSON with dead/reused `(pid, startTimeTicks)` -> unlinks safely under held kernel `LOCK_EX`.
+ *    - Incomplete/0-byte file -> checks Linux `/proc/<pid>/fd/*` (`findOpenFileHolderPid`):
+ *      - If ANY live same-UID process holds `(dev, ino)` open -> refuses immediately (NEVER steals from
+ *        an alive paused external publisher regardless of elapsed time — V6-3).
+ *      - If NO live process holds `(dev, ino)` open -> proven abandoned (e.g. `SIGKILL`ed creator) ->
+ *        unlinks safely under held kernel `LOCK_EX` and publishes complete owner JSON via atomic `linkSync`.
+ * 4. `release()` unlinks ONLY our own `(dev, ino)` while STILL holding kernel `LOCK_EX`, then releases
+ *    kernel `flock` (leaving the 0-byte `.flock` guard inode intact).
  */
 export class ServiceInstanceLock {
   private readonly lockPath: string;
-  private readonly incompleteLockGraceMs: number;
-  private readonly acquireWaitMs: number;
+  private readonly flockGuardPath: string;
   private readonly fsOps: ServiceInstanceLockOptions['fsOps'];
+  private readonly afterKernelLockHook?: () => void;
+  private kernelLock: KernelFlockHandle | null = null;
   private ownedInode: FileInodeIdentity | null = null;
 
   constructor(dedupeFilePath: string, opts: ServiceInstanceLockOptions = {}) {
     this.lockPath = `${path.resolve(dedupeFilePath)}.lock`;
-    this.incompleteLockGraceMs = Math.max(50, opts.incompleteLockGraceMs ?? DEFAULT_INCOMPLETE_LOCK_GRACE_MS);
-    this.acquireWaitMs = Math.max(
-      this.incompleteLockGraceMs + 250,
-      opts.acquireWaitMs ?? 2_500,
-    );
+    this.flockGuardPath = `${this.lockPath}.flock`;
     this.fsOps = opts.fsOps;
+    this.afterKernelLockHook = opts.afterKernelLockHook;
   }
 
   public getLockPath(): string {
     return this.lockPath;
   }
 
-  private sleepSync(ms: number): void {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(1, ms));
+  public getFlockGuardPath(): string {
+    return this.flockGuardPath;
   }
 
   public acquire(): void {
-    if (this.ownedInode) return;
+    if (this.ownedInode && this.kernelLock) return;
     const dir = path.dirname(this.lockPath);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     fs.chmodSync(dir, 0o700);
@@ -122,21 +131,29 @@ export class ServiceInstanceLock {
     }
 
     const myUid = typeof process.getuid === 'function' ? process.getuid() : -1;
-    const deadline = Date.now() + this.acquireWaitMs;
-    let observedIncomplete: {
-      dev: number;
-      ino: number;
-      size: number;
-      mtimeMs: number;
-      firstSeenAt: number;
-    } | null = null;
+    let acquiredKernelLock: KernelFlockHandle | null = null;
 
     try {
-      while (true) {
+      // 2. Acquire non-blocking kernel-released LOCK_EX on persistent guard inode (V6-3 + V6-4).
+      acquiredKernelLock = acquireKernelFlock(this.flockGuardPath, { nonBlocking: true });
+      if (!acquiredKernelLock) {
+        throw new Error(
+          `Another doorbell service instance is already running (kernel flock held: ${this.flockGuardPath})`,
+        );
+      }
+
+      if (this.afterKernelLockHook) {
+        this.afterKernelLockHook();
+      }
+
+      // 3. Serialized under held kernel LOCK_EX: inspect any existing metadata lock, recover ONLY
+      //    proven-dead/proven-abandoned locks, and publish complete owner JSON via atomic linkSync.
+      for (let attempt = 0; attempt < 3; attempt++) {
         try {
-          // Atomic non-overwriting publication of the ALREADY-COMPLETE lock file!
           fs.linkSync(tmpPath, this.lockPath);
+          this.kernelLock = acquiredKernelLock;
           this.ownedInode = tmpInode;
+          acquiredKernelLock = null; // ownership transferred to this.kernelLock
           return;
         } catch (err) {
           const e = err as NodeJS.ErrnoException;
@@ -147,7 +164,6 @@ export class ServiceInstanceLock {
         try {
           st = fs.lstatSync(this.lockPath);
         } catch {
-          observedIncomplete = null;
           continue; // disappeared concurrently
         }
         if (st.isSymbolicLink() || !st.isFile()) {
@@ -175,7 +191,6 @@ export class ServiceInstanceLock {
         }
 
         if (parsedValid) {
-          observedIncomplete = null;
           const holderProc = readProcInfo(holderPid);
           const isAlive =
             holderProc !== null && (!holderTicks || holderProc.startTimeTicks === holderTicks);
@@ -184,63 +199,29 @@ export class ServiceInstanceLock {
               `Another doorbell service instance is already running (PID ${holderPid}, lock ${this.lockPath})`,
             );
           }
-          // Confirmed dead/reused PID -> verify exact inode before unlink.
-          try {
-            const recheck = fs.lstatSync(this.lockPath);
-            if (recheck.dev === st.dev && recheck.ino === st.ino) {
-              fs.unlinkSync(this.lockPath);
-            }
-          } catch {
-            // another starter cleaned it
-          }
+          // Confirmed dead/reused PID while holding kernel LOCK_EX -> safe serialized unlink.
+          fs.unlinkSync(this.lockPath);
           continue;
         }
 
-        // Unreadable / empty lock file: NEVER steal immediately (live starter may be publishing it).
-        const now = Date.now();
-        if (
-          !observedIncomplete ||
-          observedIncomplete.dev !== st.dev ||
-          observedIncomplete.ino !== st.ino ||
-          observedIncomplete.size !== st.size ||
-          observedIncomplete.mtimeMs !== st.mtimeMs
-        ) {
-          observedIncomplete = {
-            dev: st.dev,
-            ino: st.ino,
-            size: st.size,
-            mtimeMs: st.mtimeMs,
-            firstSeenAt: now,
-          };
+        // External/legacy incomplete lock (created without flock): NEVER use timestamp/grace as proof of death (V6-3)!
+        // Check Linux /proc/<pid>/fd/* to prove whether ANY live same-UID process holds this inode open.
+        const openHolderPid = findOpenFileHolderPid(st.dev, st.ino);
+        if (openHolderPid !== null) {
+          throw new Error(
+            `Another doorbell service instance is already running (PID ${openHolderPid} holds open lock fd: ${this.lockPath})`,
+          );
         }
 
-        const fileAgeMs = Math.max(now - st.mtimeMs, now - observedIncomplete.firstSeenAt);
-        const unchangedAcrossGrace = now - observedIncomplete.firstSeenAt >= this.incompleteLockGraceMs;
-        if (unchangedAcrossGrace && fileAgeMs >= this.incompleteLockGraceMs) {
-          // Proven abandoned incomplete lock (unchanged across full grace window) -> inode-checked unlink.
-          try {
-            const recheck = fs.lstatSync(this.lockPath);
-            if (
-              recheck.dev === st.dev &&
-              recheck.ino === st.ino &&
-              recheck.size === st.size &&
-              recheck.mtimeMs === st.mtimeMs
-            ) {
-              fs.unlinkSync(this.lockPath);
-              observedIncomplete = null;
-            }
-          } catch {
-            // disappeared concurrently
-          }
-          continue;
-        }
-
-        if (now >= deadline) {
-          throw new Error(`Another doorbell service instance lock is unreadable (${this.lockPath})`);
-        }
-        this.sleepSync(25);
+        // Proven abandoned: no process holds kernel flock AND no live process holds this inode open -> safe serialized unlink.
+        fs.unlinkSync(this.lockPath);
       }
+
+      throw new Error(`Unable to publish exclusive service lock metadata (${this.lockPath})`);
     } finally {
+      if (acquiredKernelLock) {
+        acquiredKernelLock.release();
+      }
       try {
         if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
       } catch {
@@ -250,16 +231,24 @@ export class ServiceInstanceLock {
   }
 
   public release(): void {
-    if (!this.ownedInode) return;
     const owned = this.ownedInode;
+    const kLock = this.kernelLock;
     this.ownedInode = null;
+    this.kernelLock = null;
     try {
-      const st = fs.lstatSync(this.lockPath);
-      if (st.isFile() && st.dev === owned.dev && st.ino === owned.ino) {
-        fs.unlinkSync(this.lockPath);
+      // Unlink metadata ONLY while still holding kernel LOCK_EX so no concurrent starter can race (V6-4).
+      if (owned) {
+        const st = fs.lstatSync(this.lockPath);
+        if (st.isFile() && st.dev === owned.dev && st.ino === owned.ino) {
+          fs.unlinkSync(this.lockPath);
+        }
       }
     } catch {
       // already removed
+    } finally {
+      if (kLock) {
+        kLock.release();
+      }
     }
   }
 }

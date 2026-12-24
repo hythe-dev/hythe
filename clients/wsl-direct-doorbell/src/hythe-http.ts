@@ -27,12 +27,21 @@ export interface UnreadReconcileResult {
   totalReported: number | null;
 }
 
+export type ReplyLookupStatus = 'replied' | 'not_replied' | 'indeterminate';
+
 export interface ReplyCheckResult {
+  status: ReplyLookupStatus;
   replied: boolean;
   replyMessageId?: string;
   pagesFetched: number;
   truncated: boolean;
+  /** Machine-readable reason when `status === 'indeterminate'` (V6-1). */
+  reason?: string;
 }
+
+type StrictToolCallResult =
+  | { ok: true; payload: unknown }
+  | { ok: false; reason: 'mcp_tool_error' | 'missing_tool_text' | 'invalid_tool_json' };
 
 /**
  * Minimal Hythe MCP HTTP client (`POST /mcp` + `GET /agent/whoami`).
@@ -280,7 +289,14 @@ export class HytheHttpClient {
   }
 
   /**
-   * Paginated, credential-attributed reply lookup (F3 + F5).
+   * Paginated, credential-attributed reply lookup (F3 + F5 + V6-1).
+   * Explicitly separates three outcomes (`status`):
+   * - `'replied'`: proven credential-attributed reply by `laneId` to `originalSender` citing `ringMessageId`.
+   * - `'not_replied'`: search completed cleanly across all pages (non-truncated, zero list/detail/tool errors)
+   *   with no matching credential-attributed reply.
+   * - `'indeterminate'`: MCP `result.isError`, malformed list/entry, candidate detail error, or
+   *   pagination `truncated: true` prevented proving absence of a reply (callers MUST NOT treat as `'not_replied'`).
+   *
    * Counts a reply as success ONLY when ALL of the following are proven:
    * 1. `attributionSource === "credential"` (rejects `asserted`, `server-default`, `unknown`).
    * 2. `authoredBy === laneId` AND `from === laneId` (exact lane identity).
@@ -307,9 +323,10 @@ export class HytheHttpClient {
     let offset = 0;
     let pagesFetched = 0;
     let truncated = false;
+    let indeterminateReason: string | null = null;
 
     for (let page = 0; page < maxPages; page++) {
-      const payload = await this.callTool(observerAuth, 'get_ai_messages', {
+      const listCall = await this.callToolStrict(observerAuth, 'get_ai_messages', {
         agentId: originalSender,
         from: laneId,
         unreadOnly: false,
@@ -322,19 +339,48 @@ export class HytheHttpClient {
         offset,
       });
       pagesFetched++;
-      if (!payload || typeof payload !== 'object') {
-        return { replied: false, pagesFetched, truncated };
+      if (!listCall.ok) {
+        return {
+          status: 'indeterminate',
+          replied: false,
+          pagesFetched,
+          truncated: false,
+          reason: listCall.reason,
+        };
+      }
+      const payload = listCall.payload;
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        return {
+          status: 'indeterminate',
+          replied: false,
+          pagesFetched,
+          truncated: false,
+          reason: 'malformed_reply_list',
+        };
       }
       const rec = payload as Record<string, unknown>;
-      if (!Array.isArray(rec.messages)) {
-        return { replied: false, pagesFetched, truncated };
+      if (typeof rec.error === 'string' || !Array.isArray(rec.messages)) {
+        return {
+          status: 'indeterminate',
+          replied: false,
+          pagesFetched,
+          truncated: false,
+          reason: typeof rec.error === 'string' ? 'reply_list_error_payload' : 'malformed_reply_list',
+        };
       }
 
       for (const entry of rec.messages) {
-        if (!entry || typeof entry !== 'object') continue;
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+          indeterminateReason ??= 'malformed_reply_entry';
+          continue;
+        }
         const e = entry as Record<string, unknown>;
-        const replyId = typeof e.id === 'string' ? e.id : '';
-        if (!replyId) continue;
+        const replyId = typeof e.id === 'string' ? e.id.trim() : '';
+        if (!replyId) {
+          indeterminateReason ??= 'malformed_reply_entry';
+          continue;
+        }
+        if (replyId === ringMessageId) continue;
 
         // Fast reject if compact entry already proves non-credential or wrong author.
         if (typeof e.attributionSource === 'string' && e.attributionSource !== 'credential') {
@@ -347,14 +393,31 @@ export class HytheHttpClient {
         // Always inspect full detail with markAsRead: false to verify exact credential
         // attribution, authoredBy, recipient (`to` / `requestedTo`), and citation without
         // retaining or logging any message text.
-        const detail = await this.callTool(observerAuth, 'get_message_detail', {
-          messageId: replyId,
-          agentId: originalSender,
-          markAsRead: false,
-        });
-        if (!detail || typeof detail !== 'object') continue;
+        let detailCall: StrictToolCallResult;
+        try {
+          detailCall = await this.callToolStrict(observerAuth, 'get_message_detail', {
+            messageId: replyId,
+            agentId: originalSender,
+            markAsRead: false,
+          });
+        } catch {
+          indeterminateReason ??= 'candidate_detail_fetch_error';
+          continue;
+        }
+        if (!detailCall.ok) {
+          indeterminateReason ??= `candidate_detail_${detailCall.reason}`;
+          continue;
+        }
+        const detail = detailCall.payload;
+        if (!detail || typeof detail !== 'object' || Array.isArray(detail)) {
+          indeterminateReason ??= 'malformed_candidate_detail';
+          continue;
+        }
         const d = detail as Record<string, unknown>;
-        if (typeof d.error === 'string') continue;
+        if (typeof d.error === 'string') {
+          indeterminateReason ??= 'candidate_detail_error_payload';
+          continue;
+        }
 
         const attributionSource =
           typeof d.attributionSource === 'string' ? d.attributionSource : 'unknown';
@@ -387,7 +450,13 @@ export class HytheHttpClient {
         const body = typeof d.content === 'string' ? d.content : '';
         const summary = typeof d.summary === 'string' ? d.summary : '';
         if (body.includes(ringMessageId) || summary.includes(ringMessageId)) {
-          return { replied: true, replyMessageId: replyId, pagesFetched, truncated: false };
+          return {
+            status: 'replied',
+            replied: true,
+            replyMessageId: replyId,
+            pagesFetched,
+            truncated: false,
+          };
         }
       }
 
@@ -403,14 +472,32 @@ export class HytheHttpClient {
       offset = nextOffset;
     }
 
-    return { replied: false, pagesFetched, truncated };
+    if (truncated) {
+      return {
+        status: 'indeterminate',
+        replied: false,
+        pagesFetched,
+        truncated: true,
+        reason: 'reply_search_truncated',
+      };
+    }
+    if (indeterminateReason) {
+      return {
+        status: 'indeterminate',
+        replied: false,
+        pagesFetched,
+        truncated: false,
+        reason: indeterminateReason,
+      };
+    }
+    return { status: 'not_replied', replied: false, pagesFetched, truncated: false };
   }
 
-  private async callTool(
+  private async callToolStrict(
     auth: HytheHttpAuth,
     toolName: string,
     args: Record<string, unknown>,
-  ): Promise<unknown> {
+  ): Promise<StrictToolCallResult> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       'x-api-key': auth.apiKey,
@@ -448,11 +535,26 @@ export class HytheHttpClient {
       );
     }
     if (rpc.result?.isError) {
-      return null;
+      return { ok: false, reason: 'mcp_tool_error' };
     }
 
     const text = rpc.result?.content?.[0]?.text;
-    if (typeof text !== 'string') return null;
-    return JSON.parse(text);
+    if (typeof text !== 'string') {
+      return { ok: false, reason: 'missing_tool_text' };
+    }
+    try {
+      return { ok: true, payload: JSON.parse(text) };
+    } catch {
+      return { ok: false, reason: 'invalid_tool_json' };
+    }
+  }
+
+  private async callTool(
+    auth: HytheHttpAuth,
+    toolName: string,
+    args: Record<string, unknown>,
+  ): Promise<unknown> {
+    const res = await this.callToolStrict(auth, toolName, args);
+    return res.ok ? res.payload : null;
   }
 }
