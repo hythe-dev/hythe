@@ -26,6 +26,7 @@ import {
 import { SqliteVecClient } from '../../memory/sqlite-vec-client.js';
 import { applyEng4Schema } from '../eng4/init.js';
 import type { RequestContext } from '../../middleware/auth/types.js';
+import { WakeOutbox, type WakeConfig } from '../../wake-outbox.js';
 import {
   authorizeGraphMutation as authorizeGraphMutationImpl,
   authorizeGraphRead as authorizeGraphReadImpl,
@@ -117,6 +118,7 @@ interface ExactOwnerCatalog {
 }
 
 export class MemoryManager {
+  readonly wakeOutbox: WakeOutbox;
   /** ENG-2 index diet: hard cap on graph_lookup_keys rows per memory. */
   static readonly MAX_LOOKUP_KEYS_PER_MEMORY = 64;
   /** Smallest honest context budget that can carry identity + budget metadata. */
@@ -143,7 +145,7 @@ export class MemoryManager {
   ownerCatalogBuilds = 0;
   readonly contentSizeThreshold: number = parseInt(process.env.CONTENT_SIZE_THRESHOLD || '51200', 10); // 50KB default
 
-  constructor(dbPath: string = './data/unified-platform.db') {
+  constructor(dbPath: string = './data/unified-platform.db', wakeConfig: WakeConfig = { mode: 'off' }) {
     this.db = new Database(dbPath);
     this.dbPath = dbPath;
     this.memorySystem = this.createEmptyMemorySystem();
@@ -152,6 +154,8 @@ export class MemoryManager {
     // ENG-4 control plane (2a): per-connection FK pragma + atomic idempotent
     // DDL from the single-source migration; isolated DB only.
     applyEng4Schema(this.db);
+    this.wakeOutbox = new WakeOutbox(this.db, wakeConfig,
+      event => console.warn(`[wake-outbox] ${event}`));
     this.loadMemoryFromDatabase();
     this.initializeAdvancedSystems();
     this.initializeDualWrite();
@@ -2939,7 +2943,8 @@ export class MemoryManager {
     metadata?: Record<string, any>,
     tenantId: string = 'default',
     context?: RequestContext,
-    supersedes: string[] = []
+    supersedes: string[] = [],
+    wakeTarget?: unknown
   ): Promise<string> {
     const id = uuidv4();
     const fromActorType = context?.authType || null;
@@ -2965,6 +2970,7 @@ export class MemoryManager {
       const recipientAliases = this.getMailboxAliases(to, tenantId);
       const write = this.db.transaction(() => {
         stmt.run(id, from, to, content, messageType, priority, JSON.stringify(storedMetadata), tenantId, fromActorType, fromActorId, summary);
+        this.wakeOutbox.enqueue(id, wakeTarget, context);
         if (requestedSupersedes.length === 0) return;
 
         const idPlaceholders = requestedSupersedes.map(() => '?').join(',');
@@ -3012,6 +3018,7 @@ export class MemoryManager {
       throw err;
     }
 
+    this.wakeOutbox.signal();
     console.log(`💬 Stored message: ${from} → ${to} [${messageType}]`);
     return id;
   }

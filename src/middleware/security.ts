@@ -948,6 +948,7 @@ export const ValidationSchemas = {
     messageType: Joi.string().valid('direct', 'info', 'task', 'query', 'response', 'collaboration').optional(),
     type: Joi.string().valid('direct', 'info', 'task', 'query', 'response', 'collaboration').optional(), // legacy alias
     priority: Joi.string().valid('low', 'normal', 'high', 'urgent').optional(),
+    wakeTarget: Joi.string().valid('txgrok', 'platform').optional(),
     broadcast: Joi.boolean().optional(),
     toCapabilities: Joi.array().items(Joi.string().max(50)).max(20).optional(),
     capabilities: Joi.array().items(Joi.string().max(50)).max(20).optional(),

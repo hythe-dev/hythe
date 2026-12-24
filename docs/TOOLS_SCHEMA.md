@@ -467,6 +467,14 @@ Parameters
       "description": "Message priority",
       "default": "normal"
     },
+    "wakeTarget": {
+      "type": "string",
+      "enum": [
+        "txgrok",
+        "platform"
+      ],
+      "description": "Explicit delivery selector for a direct message to the shared grok mailbox. No selector means no wake. Server-side mode, configured endpoint pin, active registration, credential-proven sender and target allowlists still apply; never permission to execute."
+    },
     "supersedes": {
       "type": "array",
       "items": {

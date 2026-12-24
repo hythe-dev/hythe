@@ -43,6 +43,7 @@ import {
   resolveAgentAuthMode,
 } from './agent-auth/index.js';
 import { messageAttribution, readMessageAttribution } from './agent-auth/attribution.js';
+import { WakeWorker, wakeConfigFromEnvironment, type WakeConfig } from './wake-outbox.js';
 import type { AgentAuthMode } from './agent-auth/index.js';
 import {
   performRelatedContextDiscovery,
@@ -81,10 +82,16 @@ export class NeuralMCPServer {
   private lifecycleState: 'initialized' | 'starting' | 'ready' | 'closing' | 'closed' = 'initialized';
   private agentCredentialStore: AgentCredentialStore;
   private agentAuthMode: AgentAuthMode;
+  private wakeWorker: WakeWorker;
 
   constructor(port: number = 6174, dbPath?: string) {
     this.port = port;
-    this.memoryManager = new MemoryManager(dbPath);
+    let wakeConfig: WakeConfig = { mode: 'off' };
+    try { wakeConfig = wakeConfigFromEnvironment(); }
+    catch { console.warn('[wake-outbox] configuration_invalid; disabled'); }
+    this.memoryManager = new MemoryManager(dbPath, wakeConfig);
+    this.wakeWorker = new WakeWorker(this.memoryManager.wakeOutbox,
+      event => console.warn(`[wake-outbox] ${event}`));
     this.agentCredentialStore = new AgentCredentialStore(this.memoryManager.getDb());
     this.agentAuthMode = resolveAgentAuthMode();
     this.agentId = 'unified-neural-mcp-server';
@@ -715,7 +722,12 @@ export class NeuralMCPServer {
             attribution: messageAttribution(reqContext, from, senderAgentId),
           },
           reqContext.tenantId,
-          reqContext
+          reqContext,
+          [],
+          !boundMessageArgs.broadcast &&
+            !(Array.isArray(boundMessageArgs.toCapabilities) && boundMessageArgs.toCapabilities.length) &&
+            !(Array.isArray(boundMessageArgs.capabilities) && boundMessageArgs.capabilities.length)
+            ? boundMessageArgs.wakeTarget : undefined
         );
 
         await this.publishEventToUnified('ai.message', {
@@ -4025,7 +4037,8 @@ export class NeuralMCPServer {
               messageData.metadata,
               tenantId,
               context,
-              Array.isArray(args.supersedes) ? args.supersedes : []
+              Array.isArray(args.supersedes) ? args.supersedes : [],
+              !broadcast && !capSelector?.length ? args.wakeTarget : undefined
             );
             // NE-S6b: Audit log
             this.memoryManager.auditLog('send_ai_message', senderAgentId, content, targetAgentId);
@@ -5365,6 +5378,7 @@ export class NeuralMCPServer {
         return;
       }
       this.lifecycleState = 'ready';
+      this.wakeWorker.start();
 
       console.log(`🧠 Unified Neural AI Collaboration MCP Server started on port ${this.port}`);
       console.log(`📡 MCP Endpoint: http://localhost:${this.port}/mcp`);
@@ -5434,7 +5448,8 @@ export class NeuralMCPServer {
   private shutdownResources(): Promise<void> {
     if (this.resourceShutdownPromise) return this.resourceShutdownPromise;
 
-    const hasAsyncListeners = Boolean(this.httpServer?.listening || this.messageHubStarted);
+    const hasAsyncListeners = Boolean(this.httpServer?.listening || this.messageHubStarted ||
+      this.memoryManager.wakeOutbox.config.mode !== 'off');
     if (!hasAsyncListeners) {
       // Most in-process tests construct the app without calling start(). Keep
       // their historical fire-and-forget close safe while still returning an
@@ -5451,6 +5466,9 @@ export class NeuralMCPServer {
     const httpDrain = this.stopHttpListener();
     this.resourceShutdownPromise = (async () => {
       const errors: unknown[] = [];
+
+      try { await this.wakeWorker.stop(); }
+      catch (error) { errors.push(error); }
 
       if (this.messageHub && this.messageHubStarted) {
         try {
