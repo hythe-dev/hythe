@@ -93,8 +93,17 @@ using the request key. A retained test row cannot be dispatched through live
 mode, or vice versa: a mode mismatch becomes a terminal policy failure without
 HTTP. Changing the mode never upgrades previously queued pointers.
 
-Live delivery uses the endpoint pinned in operator configuration and requires
-an existing `grok` registration with `status: active` in the intended tenant.
+### Operator registration prerequisite
+
+Before enabling live mode, the operator must ensure that `agent_registrations`
+contains the exact agent ID `grok` with `status: active` in the intended tenant
+(`default` for this pilot). A per-agent credential alone does not satisfy this
+registration check. The pilot bot gateway does not expose `register_agent`, so
+registration is an operator step using an authorized MCP client that exposes
+that tool. Verify the resulting tenant, agent ID and active status before
+enabling wakes; do not rely on the bot to register itself through the gateway.
+
+Live delivery uses the endpoint pinned in operator configuration.
 The registration's optional discovery endpoint and expiry metadata are not
 live routing authority: ordinary `register_agent` calls can clear or replace
 them. They cannot redirect or silently disable the pinned live route. TEST
@@ -316,7 +325,10 @@ It is incomplete until the live contract and the following pins are filled in:
    Keep `HYTHE_WAKE_MODE=off` for this step. Check `/ready` is HTTP 200 with
    `ready:true,degraded:false`, and authenticated discovery/read-only mail
    access work before resuming writers. Use the existing protected client for
-   authentication; never place keys in shell arguments.
+   authentication; never place keys in shell arguments. Before running Compose,
+   verify its project identity and preserve rollback artifacts independently
+   of the old container: same-project reconciliation can remove even a renamed
+   rollback container. See [Compose project identity and rollback retention](PAVILION-PRODUCTION.md#compose-project-identity-and-rollback-retention).
 5. **Private network, after separate approval:** inspect the proposed network
    name before creating it. An existing network must be internal and contain
    only the intended endpoints; abort on an unexpected object. The proposed
@@ -336,9 +348,9 @@ It is incomplete until the live contract and the following pins are filled in:
    even when the private bridge exists. No endpoint probe or ring is authorized
    by this document.
 6. **Activation is a separate gate:** only after the receiver's own approval,
-   ingress isolation, proof attestation and exact configuration pins may the
-   operator select live mode. The sole sender is `claude-desktop-ws01`, target
-   `platform`, mailbox `grok`. A real canary needs separate explicit approval;
+   ingress isolation, proof attestation, active `grok` registration and exact
+   configuration pins may the operator select live mode. The sole sender is
+   `claude-desktop-ws01`, target `platform`, mailbox `grok`. A real canary needs separate explicit approval;
    do not use ordinary mail as an accidental canary. Activation configuration
    is listed above; a command that actually selects it is deliberately deferred
    until the sender/receiver joint tests and operational pins are accepted.
