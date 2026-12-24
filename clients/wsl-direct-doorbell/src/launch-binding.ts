@@ -23,6 +23,8 @@ export interface LaunchBindingRecord {
   sessionSecret: string;
   socketPath: string;
   supervisorPid: number;
+  /** Kernel start time in clock ticks from `/proc/<supervisorPid>/stat` field 22 (for rollback ownership verification — V5-4). */
+  supervisorStartTimeTicks: string;
   sessionPid: number;
   /** Kernel start time in clock ticks from `/proc/<sessionPid>/stat` field 22 (blocks PID reuse). */
   sessionStartTimeTicks: string;
@@ -46,6 +48,12 @@ export interface AtomicWriteFsOps {
   writeFileSync?: typeof fs.writeFileSync;
   fsyncSync?: typeof fs.fsyncSync;
   renameSync?: typeof fs.renameSync;
+  chmodSync?: typeof fs.chmodSync;
+}
+
+export interface FileInodeIdentity {
+  dev: number;
+  ino: number;
 }
 
 export function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -103,11 +111,11 @@ export function readProcInfo(pid: number): ProcProcessInfo | null {
   const procBase = `/proc/${pid}`;
   try {
     const statRaw = fs.readFileSync(`${procBase}/stat`, 'utf8');
-    // Field 2 (`comm`) may contain spaces/parens, so locate the LAST `)`.
     const closeIdx = statRaw.lastIndexOf(')');
     if (closeIdx === -1) return null;
     const afterComm = statRaw.slice(closeIdx + 2).trim().split(/\s+/);
-    // After `comm`: index 0 = state (field 3), index 1 = ppid (field 4), index 19 = starttime (field 22).
+    const state = afterComm[0];
+    if (state === 'Z' || state === 'X') return null;
     const ppid = Number(afterComm[1]);
     const startTimeTicks = afterComm[19];
     if (!Number.isInteger(ppid) || !startTimeTicks || !/^\d+$/.test(startTimeTicks)) {
@@ -346,6 +354,8 @@ export function readLaunchBindingRecord(
     !r.socketPath ||
     typeof r.supervisorPid !== 'number' ||
     !Number.isInteger(r.supervisorPid) ||
+    typeof r.supervisorStartTimeTicks !== 'string' ||
+    !/^\d+$/.test(r.supervisorStartTimeTicks) ||
     typeof r.sessionPid !== 'number' ||
     !Number.isInteger(r.sessionPid) ||
     typeof r.sessionStartTimeTicks !== 'string' ||
@@ -367,17 +377,51 @@ export function readLaunchBindingRecord(
 }
 
 /**
- * Atomically writes a mode-`0600` launch binding record (`tmp` + `fsync` + `rename`),
- * removing ONLY this call's temporary file if write, fsync, rename, or chmod fails (R1).
+ * Removes `filePath` ONLY if it still points to `ownedInode` (`dev`, `ino`) AND
+ * (if readable) carries `expectedLaunchId`, so a replacement launch's record is NEVER removed (V5-5).
+ */
+export function removeOwnedBindingRecordIfMatching(
+  filePath: string,
+  expectedLaunchId: string,
+  ownedInode: FileInodeIdentity | null,
+): void {
+  const resolved = path.resolve(filePath);
+  try {
+    const st = fs.lstatSync(resolved);
+    if (!st.isFile() || st.isSymbolicLink()) return;
+    if (ownedInode && (st.dev !== ownedInode.dev || st.ino !== ownedInode.ino)) {
+      return; // replaced by a different launch!
+    }
+    const current = readLaunchBindingRecord(resolved);
+    if (current.ok && current.record.launchId !== expectedLaunchId) {
+      return; // belongs to a different launch!
+    }
+    // Re-verify inode right before unlink
+    const st2 = fs.lstatSync(resolved);
+    if (ownedInode && (st2.dev !== ownedInode.dev || st2.ino !== ownedInode.ino)) {
+      return;
+    }
+    fs.unlinkSync(resolved);
+  } catch {
+    // already removed
+  }
+}
+
+/**
+ * Atomically writes a mode-`0600` launch binding record (`tmp` + `fsync` + `chmod 0600` + `rename`),
+ * returning the published `(dev, ino)`.
+ * On ANY failure — including a post-rename error (V5-5) — removes ONLY this launch's temp file
+ * or published inode (never touching a replacement launch's record!).
  */
 export function writeLaunchBindingRecordAtomic(
   filePath: string,
   record: LaunchBindingRecord,
   fsOps: AtomicWriteFsOps = {},
-): void {
+): FileInodeIdentity {
   const writeFn = fsOps.writeFileSync ?? fs.writeFileSync;
   const fsyncFn = fsOps.fsyncSync ?? fs.fsyncSync;
   const renameFn = fsOps.renameSync ?? fs.renameSync;
+  const chmodFn = fsOps.chmodSync ?? fs.chmodSync;
 
   const resolved = path.resolve(filePath);
   const dir = path.dirname(resolved);
@@ -387,6 +431,7 @@ export function writeLaunchBindingRecordAtomic(
   const tmpPath = `${resolved}.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
   let fd: number | null = null;
   let renamed = false;
+  let ownInode: FileInodeIdentity | null = null;
 
   try {
     fd = fs.openSync(
@@ -399,9 +444,17 @@ export function writeLaunchBindingRecordAtomic(
     fs.closeSync(fd);
     fd = null;
 
+    // Ensure 0600 permissions BEFORE publishing and record our exact (dev, ino).
+    fs.chmodSync(tmpPath, 0o600);
+    const tmpStat = fs.lstatSync(tmpPath);
+    ownInode = { dev: tmpStat.dev, ino: tmpStat.ino };
+
     renameFn(tmpPath, resolved);
     renamed = true;
-    fs.chmodSync(resolved, 0o600);
+
+    // Final permission confirmation (if this throws, catch cleans ONLY ownInode — V5-5!).
+    chmodFn(resolved, 0o600);
+    return ownInode;
   } catch (err) {
     if (fd !== null) {
       try {
@@ -418,6 +471,9 @@ export function writeLaunchBindingRecordAtomic(
       } catch {
         // ignore temp cleanup error
       }
+    } else if (ownInode) {
+      // V5-5: Post-rename failure -> remove ONLY the exact inode published by THIS launch.
+      removeOwnedBindingRecordIfMatching(resolved, record.launchId, ownInode);
     }
     throw err;
   }

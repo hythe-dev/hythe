@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import { DurableDedupeStore, ServiceInstanceLock, makeDedupeKey } from './dedupe.js';
 import { createDeliveryAdapter, type DeliveryAdapter } from './delivery.js';
-import { evaluateRingGate, formatRingLine } from './gate.js';
+import { evaluateRingGate, formatRingLine, parseHytheTimestampMs } from './gate.js';
 import { LaneHubClient, type IncomingHubEvent } from './hub-client.js';
 import { HytheHttpClient, type HytheHttpAuth } from './hythe-http.js';
 import { StructuredLogger } from './logger.js';
@@ -42,17 +42,20 @@ export interface DirectDoorbellHooks {
   afterMarkInProgressHook?: (laneId: string, messageId: string) => Promise<void> | void;
   /** Optional test hook invoked immediately AFTER `awaiting_reply` is fsync'd. */
   afterMarkAwaitingReplyHook?: (laneId: string, messageId: string) => Promise<void> | void;
+  /** Optional grace period (ms) for recovering abandoned incomplete lock files in isolated crash tests (V5-2). */
+  incompleteLockGraceMs?: number;
 }
 
 /**
- * Direct Doorbell Service for WS01 WSL lanes (Rev 5).
+ * Direct Doorbell Service for WS01 WSL lanes (Rev 6).
  * - Outbound WebSocket only (zero listening ports).
- * - Acquires an exclusive single-instance lock BEFORE loading the dedupe store (M3).
+ * - Acquires a crash-safe exclusive single-instance lock BEFORE loading the dedupe store (M3 + V5-2).
  * - NO tmux typing delivery path (removed in F1). Supports ONLY native `claude-channel`
  *   (per-launch mutual-HMAC + `/proc` lineage binding, zero permission relay) and `codex-queue`.
  * - On EVERY connect: buffers incoming WS events, runs ONE bounded paginated freshness-window
  *   catch-up reconcile pass (retrying transient `whoami`/reconcile errors with bounded backoff — M2),
- *   then drains buffered events through durable dedupe (`tenant + lane + messageId`).
+ *   suppressing catch-up candidates that already have a credential-proven recipient reply citing
+ *   the exact task ID (V5-1), then drains buffered events through durable dedupe (`tenant + lane + messageId`).
  * - Retries transient `getMessageMetadata` failures with bounded backoff (M1).
  * - Pre-delivery recheck: tenant, target lane, credential-proven allowed sender,
  *   messageType task/query, direct send (not broadcast/forwarded), fresh, and active.
@@ -85,7 +88,9 @@ export class DirectDoorbellService {
     this.logger = logger ?? new StructuredLogger({ logFile: cfg.logFile });
     this.nowFn = hooks?.nowFn ?? (() => Date.now());
     this.hooks = hooks ?? {};
-    this.instanceLock = new ServiceInstanceLock(cfg.dedupeFile);
+    this.instanceLock = new ServiceInstanceLock(cfg.dedupeFile, {
+      incompleteLockGraceMs: hooks?.incompleteLockGraceMs,
+    });
     this.rateLimiter = new LaneRateLimiter(cfg.maxRingsPerHourPerLane, cfg.rateLimitWindowMs);
     this.httpClient = new HytheHttpClient(cfg.hytheHttpUrl, cfg.httpTimeoutMs);
   }
@@ -500,6 +505,47 @@ export class DirectDoorbellService {
           reason: decision.reason,
         });
         return;
+      }
+
+      // V5-1: Before dispatching a freshness catch-up candidate with no local delivery history,
+      // check Hythe for trustworthy completion evidence (a credential-attributed reply from this
+      // lane to the original sender citing the exact task messageId). Never treat `readAt`,
+      // asserted replies, or replies citing another task as completion proof.
+      if (source === 'catchup') {
+        const sentAtMs = parseHytheTimestampMs(meta.timestamp) ?? this.nowFn();
+        const sinceIso = new Date(sentAtMs - 5_000).toISOString();
+        const priorReply = await this.httpClient.checkLaneReplyCitingMessage(
+          this.apiKey,
+          decision.sender,
+          laneId,
+          meta.messageId,
+          sinceIso,
+          { maxPages: this.cfg.maxReplySearchPages },
+        );
+        if (priorReply.replied && priorReply.replyMessageId) {
+          dedupe.markAlreadyReplied(
+            this.cfg.tenantId,
+            laneId,
+            meta.messageId,
+            decision.sender,
+            priorReply.replyMessageId,
+            this.nowFn(),
+          );
+          this.maybeLogDedupeCapacityOverflow();
+          rt.inFlightIds.delete(messageId);
+          this.logger.info('ring_suppressed_already_replied', {
+            tenantId: this.cfg.tenantId,
+            laneId,
+            messageId: meta.messageId,
+            sender: decision.sender,
+            replyMessageId: priorReply.replyMessageId,
+            pagesFetched: priorReply.pagesFetched,
+            source,
+            status: 'replied',
+            reason: 'already_replied_before_catchup',
+          });
+          return;
+        }
       }
 
       const line = formatRingLine(rt.lane, meta.messageId, decision.sender);

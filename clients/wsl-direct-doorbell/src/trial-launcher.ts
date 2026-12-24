@@ -2,21 +2,24 @@
 /**
  * Trusted Per-Launch Supervisor for the dedicated restricted trial lane (`doorbell-trial-claude`).
  *
- * Security & Lifecycle Design (Rev 5 / N1 + R1 + R2):
+ * Security & Lifecycle Design (Rev 6 / N1 + R1 + R2 + V5-3 + V5-4 + V5-5):
  * 1. Validates the local restricted trial bundle (`settings.json`, `mcp-config.json`,
  *    `launch-trial-lane.sh`) before spawning anything (rejecting hooks, plugins, extra MCP
  *    servers, and bypass flags).
  * 2. Generates a fresh ephemeral `launchId` (UUID) and 256-bit `sessionSecret` per launch.
  * 3. Spawns the restricted session directly with the pinned restricted argv (NO shell).
- * 4. Transactional startup (R1): installs child error/exit handlers immediately upon spawn;
- *    if `/proc` inspection, binding-record publication, or optional channel readiness check
- *    fails, stops and reaps the child, deletes ONLY this launch's temp/record state, and rejects.
- * 5. Channel readiness reporting (R2): when `waitForChannelReadyMs > 0`, verifies that the
- *    bound channel endpoint actually comes up with matching `launchId`, `sessionPid`, mutual
- *    HMAC response, and descendant `/proc` lineage; fails closed (stopping/reaping the child)
- *    instead of presenting an unusable session as ready.
+ * 4. Transactional startup (R1 + V5-5): installs child error/exit handlers immediately upon spawn;
+ *    records BOTH supervisor and session kernel start-time ticks (for ownership-verified rollback — V5-4);
+ *    retains the published record's `(dev, ino)` so ANY post-spawn or post-rename failure stops/reaps
+ *    the child and removes ONLY this launch's temp/published record (never a replacement launch's record).
+ * 5. Effective CLI endpoint readiness (V5-3): defaults `waitForChannelEndpointMs` to
+ *    `DEFAULT_CHANNEL_ENDPOINT_WAIT_MS` (5,000 ms) in BOTH constructor and `runCli()`.
+ *    Readiness contract: verifies the channel endpoint is **bound & reachable** (`GET /status`
+ *    over Unix socket returns 200 with valid mutual HMAC, matching `launchId`, matching `sessionPid`,
+ *    and verified `/proc` descendant `channelPid` lineage). Full MCP `ready` state (`initialize` +
+ *    `notifications/initialized`) is gated separately by `ClaudeChannelAdapter.preflight()`.
  * 6. Ties the binding record lifetime to the spawned session: on exit or SIGINT/SIGTERM/SIGHUP,
- *    removes ONLY the binding record carrying this launch's `launchId`.
+ *    removes ONLY the binding record inode/launchId created by this instance.
  */
 import { execFileSync, spawn, type ChildProcess, type StdioOptions } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -29,10 +32,12 @@ import {
   isPlainObject,
   readLaunchBindingRecord,
   readProcInfo,
+  removeOwnedBindingRecordIfMatching,
   timingSafeHexEqual,
   verifyProcessLineage,
   writeLaunchBindingRecordAtomic,
   type AtomicWriteFsOps,
+  type FileInodeIdentity,
   type LaunchBindingRecord,
 } from './launch-binding.js';
 import { expandHomePath } from './secrets.js';
@@ -43,6 +48,9 @@ import {
   loadAndVerifyTrialLaneBundle,
 } from './trial-enforcement.js';
 import type { TrialBundlePaths } from './types.js';
+
+/** Positive finite default channel endpoint readiness bound used by constructor & CLI (V5-3). */
+export const DEFAULT_CHANNEL_ENDPOINT_WAIT_MS = 5_000;
 
 export interface TrialLauncherOptions {
   agentId: string;
@@ -58,15 +66,16 @@ export interface TrialLauncherOptions {
   /** Optional extra environment variables passed to the session process. */
   extraEnv?: Record<string, string>;
   /**
-   * Optional bounded wait in ms after publishing the binding record to confirm that the
-   * channel server endpoint becomes reachable for this exact launch (R2). If > 0 and the
-   * channel endpoint does not answer with valid mutual HMAC + lineage before timeout,
-   * startup fails closed and stops/reaps the spawned session.
+   * Bounded wait in ms after publishing the binding record to confirm that the channel
+   * endpoint becomes **bound & reachable** (valid mutual HMAC + matching launchId + verified
+   * `/proc` descendant lineage) for this exact launch (V5-3). Defaults to
+   * `DEFAULT_CHANNEL_ENDPOINT_WAIT_MS` (5,000 ms). Pass `0` ONLY in internal unit-test helpers
+   * whose child script runs assertions rather than hosting a channel server.
    */
   waitForChannelEndpointMs?: number;
   /** Optional test hook invoked right before atomic publication of the binding record (for R2 slow-publish tests). */
   beforePublishRecordHook?: () => Promise<void> | void;
-  /** Optional filesystem op overrides for injected write/fsync/rename failure tests (R1). */
+  /** Optional filesystem op overrides for injected write/fsync/rename/chmod failure tests (R1 + V5-5). */
   recordWriteFsOps?: AtomicWriteFsOps;
 }
 
@@ -187,7 +196,9 @@ export class TrialLaneLauncher {
   private readonly opts: TrialLauncherOptions;
   private child: ChildProcess | null = null;
   private record: LaunchBindingRecord | null = null;
+  private publishedRecordInode: FileInodeIdentity | null = null;
   private childExitPromise: Promise<void> | null = null;
+  private stopRequested = false;
 
   constructor(opts: TrialLauncherOptions) {
     this.opts = {
@@ -204,6 +215,10 @@ export class TrialLaneLauncher {
 
   public getRecord(): LaunchBindingRecord | null {
     return this.record ? { ...this.record } : null;
+  }
+
+  public getPublishedRecordInode(): FileInodeIdentity | null {
+    return this.publishedRecordInode ? { ...this.publishedRecordInode } : null;
   }
 
   public getChild(): ChildProcess | null {
@@ -242,7 +257,6 @@ export class TrialLaneLauncher {
       );
     }
 
-    // Refuse if an active launch record already points to a live session.
     const existing = readLaunchBindingRecord(this.opts.bindingRecordFile);
     if (existing.ok) {
       const existingProc = readProcInfo(existing.record.sessionPid);
@@ -251,6 +265,11 @@ export class TrialLaneLauncher {
           `Refusing duplicate launch for ${this.opts.agentId}: active session PID ${existing.record.sessionPid} already owns ${this.opts.bindingRecordFile}`,
         );
       }
+    }
+
+    const supervisorProc = readProcInfo(process.pid);
+    if (!supervisorProc) {
+      throw new Error(`Unable to read /proc/${process.pid} for supervisor process`);
     }
 
     const sessionBin = this.opts.sessionBin ?? 'claude';
@@ -265,7 +284,6 @@ export class TrialLaneLauncher {
     const launchId = crypto.randomUUID();
     const sessionSecret = crypto.randomBytes(32).toString('hex');
 
-    // Spawn the restricted session directly (no shell).
     const child = spawn(expectedSessionExe, fullArgs, {
       stdio: this.opts.stdio ?? 'inherit',
       env: {
@@ -279,7 +297,6 @@ export class TrialLaneLauncher {
     });
     this.child = child;
 
-    // R1: Install child error & exit lifecycle handlers IMMEDIATELY after spawn.
     let spawnErr: Error | null = null;
     let exited = false;
     const exitPromise = new Promise<void>((resolve) => {
@@ -315,6 +332,7 @@ export class TrialLaneLauncher {
         sessionSecret,
         socketPath: this.opts.socketPath,
         supervisorPid: process.pid,
+        supervisorStartTimeTicks: supervisorProc.startTimeTicks,
         sessionPid: child.pid,
         sessionStartTimeTicks: procInfo.startTimeTicks,
         expectedSessionExe,
@@ -327,24 +345,34 @@ export class TrialLaneLauncher {
         await this.opts.beforePublishRecordHook();
       }
 
+      if (this.stopRequested) {
+        throw new Error('Trial launcher stop requested during startup');
+      }
       if (exited || spawnErr) {
         throw spawnErr ?? new Error('Restricted session exited before binding record publication');
       }
 
-      writeLaunchBindingRecordAtomic(
+      // V5-5: writeLaunchBindingRecordAtomic handles its own temp & post-rename cleanup on error
+      // and returns our exact published (dev, ino) so subsequent cleanup never removes a replacement.
+      this.publishedRecordInode = writeLaunchBindingRecordAtomic(
         this.opts.bindingRecordFile,
         record,
         this.opts.recordWriteFsOps,
       );
       this.record = record;
 
-      // R2: If configured, verify that the channel endpoint actually starts for this exact launch
-      // instead of presenting an unusable session as ready.
-      const waitMs = this.opts.waitForChannelEndpointMs ?? 0;
+      // V5-3: Positive finite default endpoint readiness verification (bound & reachable).
+      const waitMs =
+        this.opts.waitForChannelEndpointMs !== undefined
+          ? this.opts.waitForChannelEndpointMs
+          : DEFAULT_CHANNEL_ENDPOINT_WAIT_MS;
       if (waitMs > 0) {
         const deadline = Date.now() + waitMs;
         let endpointUp = false;
         while (Date.now() < deadline) {
+          if (this.stopRequested) {
+            throw new Error('Trial launcher stop requested during startup');
+          }
           if (exited) {
             throw new Error('Restricted session exited before channel endpoint became reachable');
           }
@@ -364,12 +392,11 @@ export class TrialLaneLauncher {
 
       return { ...record };
     } catch (err) {
-      // R1 transactional rollback: stop & reap child, remove ONLY this launch's binding record,
-      // and leave zero live child or successful-launch state.
       await this.terminateAndReapChild(child, exitPromise);
       this.cleanupOwnBindingRecord();
       this.child = null;
       this.record = null;
+      this.publishedRecordInode = null;
       this.childExitPromise = null;
       throw err;
     }
@@ -377,18 +404,15 @@ export class TrialLaneLauncher {
 
   public cleanupOwnBindingRecord(): void {
     if (!this.record) return;
-    const ownLaunchId = this.record.launchId;
-    try {
-      const current = readLaunchBindingRecord(this.opts.bindingRecordFile);
-      if (current.ok && current.record.launchId === ownLaunchId) {
-        fs.unlinkSync(this.opts.bindingRecordFile);
-      }
-    } catch {
-      // already removed
-    }
+    removeOwnedBindingRecordIfMatching(
+      this.opts.bindingRecordFile,
+      this.record.launchId,
+      this.publishedRecordInode,
+    );
   }
 
   public async stop(): Promise<void> {
+    this.stopRequested = true;
     const child = this.child;
     const exitPromise = this.childExitPromise;
     if (child && exitPromise) {
@@ -397,6 +421,7 @@ export class TrialLaneLauncher {
     this.cleanupOwnBindingRecord();
     this.child = null;
     this.record = null;
+    this.publishedRecordInode = null;
     this.childExitPromise = null;
   }
 }
@@ -409,6 +434,15 @@ function parseArg(argv: string[], name: string, envKey: string): string {
   const fromEnv = process.env[envKey];
   if (fromEnv) return fromEnv;
   throw new Error(`Missing required argument ${name} (or env ${envKey})`);
+}
+
+function parseOptionalArg(argv: string[], name: string, envKey?: string): string | undefined {
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === name && argv[i + 1]) return argv[i + 1];
+    if (argv[i].startsWith(`${name}=`)) return argv[i].slice(name.length + 1);
+  }
+  if (envKey && process.env[envKey]) return process.env[envKey];
+  return undefined;
 }
 
 async function runCli(): Promise<void> {
@@ -428,26 +462,57 @@ async function runCli(): Promise<void> {
     'HYTHE_CHANNEL_LAUNCH_SCRIPT_FILE',
   );
 
+  // V5-3: Positive finite default endpoint readiness wait in the real CLI path!
+  const waitRaw = parseOptionalArg(argv, '--wait-for-channel-ms', 'HYTHE_CHANNEL_ENDPOINT_WAIT_MS');
+  let waitForChannelEndpointMs = DEFAULT_CHANNEL_ENDPOINT_WAIT_MS;
+  if (waitRaw !== undefined) {
+    const parsed = Number(waitRaw);
+    if (!Number.isInteger(parsed) || parsed < 100 || parsed > 120_000) {
+      throw new Error(
+        `--wait-for-channel-ms / HYTHE_CHANNEL_ENDPOINT_WAIT_MS must be an integer between 100 and 120000 (got ${waitRaw})`,
+      );
+    }
+    waitForChannelEndpointMs = parsed;
+  }
+
+  // Optional session binary/prefix overrides for isolated fake-host CLI testing only.
+  const sessionBin = parseOptionalArg(argv, '--session-bin', 'HYTHE_TRIAL_SESSION_BIN');
+  const sessionPrefixArg = parseOptionalArg(
+    argv,
+    '--session-prefix-arg',
+    'HYTHE_TRIAL_SESSION_PREFIX_ARG',
+  );
+
   const launcher = new TrialLaneLauncher({
     agentId,
     socketPath,
     bindingRecordFile,
     trialBundle: { settingsFile, mcpConfigFile, launchScriptFile },
+    waitForChannelEndpointMs,
+    sessionBin,
+    sessionPrefixArgs: sessionPrefixArg ? [sessionPrefixArg] : undefined,
   });
 
-  await launcher.start();
-  const child = launcher.getChild();
-
+  let shuttingDown = false;
   const forwardSignal = async () => {
-    await launcher.stop();
-    process.exit(0);
+    if (shuttingDown) return;
+    shuttingDown = true;
+    try {
+      await launcher.stop();
+    } finally {
+      process.exit(0);
+    }
   };
   process.on('SIGINT', () => void forwardSignal());
   process.on('SIGTERM', () => void forwardSignal());
   process.on('SIGHUP', () => void forwardSignal());
 
+  await launcher.start();
+  const child = launcher.getChild();
+
   if (child) {
     child.once('exit', (code) => {
+      if (shuttingDown) return;
       launcher.cleanupOwnBindingRecord();
       process.exit(code ?? 0);
     });

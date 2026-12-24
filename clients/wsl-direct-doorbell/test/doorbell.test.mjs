@@ -1,17 +1,19 @@
 #!/usr/bin/env node
 /**
- * Complete 30-case isolated test suite for Hythe Direct Doorbell (Rev 4).
+ * Complete 46-case isolated test suite for Hythe Direct Doorbell (Rev 6).
  *
  * Covers:
- * - All 13 original cases (adapted to Rev 4 native delivery + read-only pane inspection)
+ * - All 13 original cases (adapted to native delivery + read-only pane inspection)
  * - All 6 Exchange 2 cases + Case 20 trial bundle validation
  * - Cases 21–25: Rev 3 regressions (F3 attribution, F5 pagination/overflow, F7 retention, F8 systemd)
- * - Cases 26–30: Rev 4 regressions for EVERY re-review finding N1–N5:
- *   N1 (Case 26): per-launch supervisor binding + Linux /proc lineage + mutual HMAC + hooks/plugins rejection
- *   N2 (Case 27): strict MCP lifecycle (initialize != ready), EOF revocation, output error & backpressure
- *   N3 (Case 28): instance-safe Unix socket ownership (live refusal, stale recovery, old-instance stop)
- *   N4 (Case 29): server-constructed canonical fixed ring line (rejects arbitrary trailing text)
- *   N5 (Case 30): malformed HTTP & MCP payload resilience (null/array/scalar/bad-JSON without crashing)
+ * - Cases 26–30: Rev 4 regressions (N1–N5)
+ * - Cases 31–41: Rev 5 regressions (R1–R5, D1–D5, M1–M4, freshness-window catch-up)
+ * - Cases 42–46: Rev 6 regressions for EVERY Rev 5 review finding V5-1 through V5-5:
+ *   V5-1 (Case 42): catch-up already-replied suppression (credential-proven only)
+ *   V5-2 (Case 43): crash-safe lock publication & recovery (service lock + socket lock)
+ *   V5-3 (Case 44): real CLI positive finite default channel endpoint readiness
+ *   V5-4 (Case 45): ownership-verified rollback script (UID/start-ticks, timeout gating, dedupe preservation)
+ *   V5-5 (Case 46): post-rename chmod failure cleanup & replacement preservation
  *
  * Runs ONLY on throwaway tmux sockets (NEVER devfleet), with local mock WS/HTTP servers,
  * fake Codex CLI, real TrialLaneLauncher + fake restricted host + real ClaudeChannelMcpServer
@@ -40,7 +42,7 @@ import {
   loadConfigFile,
   normalizeConfig,
 } from '../dist/config.js';
-import { DurableDedupeStore } from '../dist/dedupe.js';
+import { DurableDedupeStore, ServiceInstanceLock } from '../dist/dedupe.js';
 import { ClaudeChannelAdapter } from '../dist/delivery.js';
 import { DirectDoorbellService } from '../dist/doorbell-service.js';
 import {
@@ -55,13 +57,14 @@ import { StructuredLogger } from '../dist/logger.js';
 import { TmuxPaneInspector, analyzeCapturedPane } from '../dist/pane.js';
 import { LaneRateLimiter } from '../dist/rate-limit.js';
 import { readProtectedSecretFile } from '../dist/secrets.js';
+import { runTrialRollback } from '../dist/rollback-trial.js';
 import {
   ALLOWED_TRIAL_HYTHE_TOOLS,
   evaluateTrialToolCall,
   loadAndVerifyTrialLaneBundle,
   validateTrialLaneBundle,
 } from '../dist/trial-enforcement.js';
-import { TrialLaneLauncher } from '../dist/trial-launcher.js';
+import { DEFAULT_CHANNEL_ENDPOINT_WAIT_MS, TrialLaneLauncher } from '../dist/trial-launcher.js';
 import { MockHytheServers } from './mock-hythe.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -71,6 +74,8 @@ const MOCK_CODEX_SCRIPT = path.join(__dirname, 'mock-codex.mjs');
 const CRASH_WORKER_SCRIPT = path.join(__dirname, 'crash-worker.mjs');
 const FAKE_CLAUDE_HOST_SCRIPT = path.join(__dirname, 'fake-claude-host.mjs');
 const CHANNEL_SERVER_DIST = path.join(ROOT_DIR, 'dist/claude-channel-server.js');
+const TRIAL_LAUNCHER_DIST = path.join(ROOT_DIR, 'dist/trial-launcher.js');
+const ROLLBACK_TRIAL_DIST = path.join(ROOT_DIR, 'dist/rollback-trial.js');
 
 const TEST_SOCKET = `hythe-doorbell-test-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
 assert.notEqual(TEST_SOCKET, 'devfleet', 'Test MUST NEVER touch devfleet');
@@ -2555,6 +2560,7 @@ async function main() {
         sessionPrefixArgs: [n3Host],
         stdio: ['ignore', 'ignore', 'pipe'],
         extraEnv: { N3_LAUNCH: tpl.trialBundle.launchScriptFile },
+        waitForChannelEndpointMs: 0,
       });
       await launcher.start();
       try {
@@ -3015,6 +3021,7 @@ async function main() {
         sessionPrefixArgs: [r3Host],
         stdio: ['ignore', 'ignore', 'pipe'],
         extraEnv: { R3_LAUNCH: tpl.trialBundle.launchScriptFile },
+        waitForChannelEndpointMs: 0,
       });
       await launcher.start();
       try {
@@ -3059,12 +3066,13 @@ async function main() {
     });
 
     // =========================================================================
-    // CASE 35 (R5): Supervised ownership-verified rollback & dedupe preservation docs check
+    // CASE 35 (R5 + V5-4): Supervised ownership-verified rollback & dedupe preservation docs check
     // =========================================================================
-    await runCase(35, 'R5 supervised ownership-verified rollback and dedupe retention guidance', async () => {
+    await runCase(35, 'R5/V5-4 supervised ownership-verified rollback script and dedupe retention guidance', async () => {
       const readme = fs.readFileSync(path.join(ROOT_DIR, 'README.md'), 'utf8');
-      assert.ok(readme.includes('Ownership-verified graceful stop'), 'README must document ownership-verified graceful stop');
-      assert.ok(readme.includes('trial-launcher.js') && readme.includes('SIGTERM'), 'Rollback must verify trial-launcher.js and send SIGTERM');
+      assert.ok(readme.includes('set -euo pipefail'), 'README rollback block must use set -euo pipefail');
+      assert.ok(readme.includes('rollback-trial.js'), 'README rollback must call the tested rollback-trial.js script');
+      assert.ok(readme.includes('supervisorStartTimeTicks') && readme.includes('SIGTERM'), 'Rollback must document UID/start-ticks verification and SIGTERM');
       assert.ok(readme.includes('PRESERVE it if the service may ever resume'), 'Rollback must warn about dedupe.json no-resend history');
       assert.ok(!readme.includes('tmux -L devfleet kill-session -t doorbell-trial 2>/dev/null || true'), 'Blind generic tmux kill-session must be removed');
     });
@@ -3292,6 +3300,7 @@ async function main() {
         sessionPrefixArgs: [d3Host],
         stdio: ['ignore', 'ignore', 'pipe'],
         extraEnv: { D3_LAUNCH: tpl.trialBundle.launchScriptFile },
+        waitForChannelEndpointMs: 0,
       });
       await launcher.start();
       try {
@@ -3387,6 +3396,7 @@ async function main() {
         sessionPrefixArgs: [d4Host],
         stdio: ['ignore', 'ignore', 'pipe'],
         extraEnv: { D4_LAUNCH: tpl.trialBundle.launchScriptFile },
+        waitForChannelEndpointMs: 0,
       });
       await launcher.start();
       try {
@@ -3594,6 +3604,752 @@ async function main() {
         await ch.stop();
       }
       assert.equal(fs.existsSync(lockPath), false, 'Orderly stop() must release instance lock');
+    });
+
+    // =========================================================================
+    // CASE 42 (V5-1): Freshness catch-up suppresses already-replied tasks (credential-proven only)
+    // =========================================================================
+    await runCase(42, 'V5-1 freshness catch-up suppresses credential-replied tasks but still rings asserted/unrelated/unanswered', async ({ caseDir, caseLogs, logger }) => {
+      const ch = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'ch') });
+      const now = Date.now();
+
+      // (a) Fresh direct task marked read BEFORE connect + valid credential-attributed reply citing exact task ID -> MUST suppress (0 rings)!
+      mock.addMessage(
+        {
+          id: 'msg-v51-already-replied',
+          from: 'grok',
+          authoredBy: 'grok',
+          to: 'doorbell-trial-claude',
+          messageType: 'task',
+          attributionSource: 'credential',
+          timestamp: new Date(now - 60_000).toISOString(),
+          readAt: new Date(now - 50_000).toISOString(),
+        },
+        { pushWs: false },
+      );
+      mock.addMessage(
+        {
+          id: 'reply-v51-valid-001',
+          from: 'doorbell-trial-claude',
+          authoredBy: 'doorbell-trial-claude',
+          to: 'grok',
+          messageType: 'response',
+          attributionSource: 'credential',
+          timestamp: new Date(now - 30_000).toISOString(),
+          content: 'Completed msg-v51-already-replied before doorbell connected.',
+        },
+        { pushWs: false },
+      );
+
+      // (b1) Fresh direct task marked read BEFORE connect, whose ONLY reply is `asserted` (untrusted!) -> MUST still ring once!
+      mock.addMessage(
+        {
+          id: 'msg-v51-asserted-reply-only',
+          from: 'grok',
+          authoredBy: 'grok',
+          to: 'doorbell-trial-claude',
+          messageType: 'task',
+          attributionSource: 'credential',
+          timestamp: new Date(now - 55_000).toISOString(),
+          readAt: new Date(now - 45_000).toISOString(),
+        },
+        { pushWs: false },
+      );
+      mock.addMessage(
+        {
+          id: 'reply-v51-spoof-asserted',
+          from: 'doorbell-trial-claude',
+          authoredBy: 'doorbell-trial-claude',
+          to: 'grok',
+          messageType: 'response',
+          attributionSource: 'asserted',
+          timestamp: new Date(now - 25_000).toISOString(),
+          content: 'Asserted fake reply citing msg-v51-asserted-reply-only',
+        },
+        { pushWs: false },
+      );
+
+      // (b2) Fresh direct task marked read BEFORE connect, whose ONLY credential reply cites a DIFFERENT task ID -> MUST still ring once!
+      mock.addMessage(
+        {
+          id: 'msg-v51-wrong-citation',
+          from: 'grok',
+          authoredBy: 'grok',
+          to: 'doorbell-trial-claude',
+          messageType: 'task',
+          attributionSource: 'credential',
+          timestamp: new Date(now - 50_000).toISOString(),
+          readAt: new Date(now - 40_000).toISOString(),
+        },
+        { pushWs: false },
+      );
+      mock.addMessage(
+        {
+          id: 'reply-v51-other-task',
+          from: 'doorbell-trial-claude',
+          authoredBy: 'doorbell-trial-claude',
+          to: 'grok',
+          messageType: 'response',
+          attributionSource: 'credential',
+          timestamp: new Date(now - 20_000).toISOString(),
+          content: 'Reply citing msg-some-other-task-999 only.',
+        },
+        { pushWs: false },
+      );
+
+      // (c) Fresh direct task marked read BEFORE connect with NO reply at all -> MUST still ring once!
+      mock.addMessage(
+        {
+          id: 'msg-v51-read-unanswered',
+          from: 'grok',
+          authoredBy: 'grok',
+          to: 'doorbell-trial-claude',
+          messageType: 'task',
+          attributionSource: 'credential',
+          timestamp: new Date(now - 45_000).toISOString(),
+          readAt: new Date(now - 35_000).toISOString(),
+        },
+        { pushWs: false },
+      );
+
+      const cfg = makeConfig(caseDir, [makeTrialChannelLane(ch)], { postDeliverDelayMs: 25 });
+      const service = new DirectDoorbellService(cfg, logger);
+      service.start();
+      try {
+        assert.ok(
+          await waitFor(
+            () =>
+              service.getDedupeRecord('doorbell-trial-claude', 'msg-v51-already-replied')?.status === 'replied' &&
+              service.getDedupeRecord('doorbell-trial-claude', 'msg-v51-asserted-reply-only')?.status === 'awaiting_reply' &&
+              service.getDedupeRecord('doorbell-trial-claude', 'msg-v51-wrong-citation')?.status === 'awaiting_reply' &&
+              service.getDedupeRecord('doorbell-trial-claude', 'msg-v51-read-unanswered')?.status === 'awaiting_reply',
+            6000,
+          ),
+          'Already-replied task must be durably suppressed while asserted/wrong-citation/unanswered tasks ring once each',
+        );
+
+        const suppressedRec = service.getDedupeRecord('doorbell-trial-claude', 'msg-v51-already-replied');
+        assert.equal(suppressedRec?.reason, 'already_replied_before_catchup');
+        assert.equal(suppressedRec?.replyMessageId, 'reply-v51-valid-001');
+        assert.ok(
+          caseLogs.some(
+            (e) =>
+              e.event === 'ring_suppressed_already_replied' &&
+              e.messageId === 'msg-v51-already-replied' &&
+              e.replyMessageId === 'reply-v51-valid-001',
+          ),
+        );
+
+        const rungIds = ch.getChannelNotifications().map((n) => n.params.meta.message_id);
+        assert.equal(rungIds.includes('msg-v51-already-replied'), false, 'Already-replied task MUST NOT ring');
+        assert.deepEqual(
+          rungIds.sort(),
+          ['msg-v51-asserted-reply-only', 'msg-v51-read-unanswered', 'msg-v51-wrong-citation'].sort(),
+        );
+      } finally {
+        await service.stop();
+        await ch.stop();
+      }
+    });
+
+    // =========================================================================
+    // CASE 43 (V5-2): Crash-safe lock publication & recovery (service lock + socket lock)
+    // =========================================================================
+    await runCase(43, 'V5-2 crash-safe lock publication recovers SIGKILLed empty locks without stealing live starters', async ({ caseDir, logger }) => {
+      const crashCreator = path.join(caseDir, 'crash-lock-creator.mjs');
+      fs.writeFileSync(
+        crashCreator,
+        `
+        import fs from 'node:fs';
+        const lockPath = process.argv[2];
+        const mode = process.argv[3]; // 'stay-empty' or 'publish-after-delay'
+        const delayMs = Number(process.argv[4] || '0');
+        const fd = fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
+        process.stdout.write('READY\\n');
+        if (mode === 'publish-after-delay') {
+          setTimeout(() => {
+            const stat = fs.readFileSync('/proc/' + process.pid + '/stat', 'utf8');
+            const ticks = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+            fs.writeSync(fd, JSON.stringify({ pid: process.pid, startTimeTicks: ticks, createdAt: new Date().toISOString() }) + '\\n');
+            fs.fsyncSync(fd);
+            fs.closeSync(fd);
+          }, delayMs);
+        }
+        setInterval(() => {}, 10000);
+        `,
+        'utf8',
+      );
+
+      async function spawnAndWaitReady(args) {
+        const child = spawn(process.execPath, [crashCreator, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+        await new Promise((resolve, reject) => {
+          let buf = '';
+          child.stdout.on('data', (c) => {
+            buf += c.toString('utf8');
+            if (buf.includes('READY')) resolve();
+          });
+          child.once('error', reject);
+          child.once('exit', (code) => reject(new Error(`crashCreator exited early (${code})`)));
+        });
+        return child;
+      }
+
+      // 43a. ServiceInstanceLock: real child creates empty lock via O_CREAT|O_EXCL, gets SIGKILLed -> service recovers!
+      const dedupeFileA = path.join(caseDir, 'a-dedupe.json');
+      const svcLockPathA = `${dedupeFileA}.lock`;
+      const killerA = await spawnAndWaitReady([svcLockPathA, 'stay-empty']);
+      killerA.kill('SIGKILL');
+      await new Promise((r) => killerA.once('exit', r));
+      assert.equal(fs.statSync(svcLockPathA).size, 0, 'Precondition: empty lock left by SIGKILLed process');
+
+      const chA = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'ch-a') });
+      const cfgA = makeConfig(caseDir, [makeTrialChannelLane(chA)], { dedupeFile: dedupeFileA });
+      const svcA = new DirectDoorbellService(cfgA, logger, { incompleteLockGraceMs: 120 });
+      svcA.start();
+      try {
+        assert.ok(await waitFor(() => serviceConnected(svcA, 'doorbell-trial-claude')));
+      } finally {
+        await svcA.stop();
+        await chA.stop();
+      }
+      assert.equal(fs.existsSync(svcLockPathA), false, 'Service stop must release recovered lock');
+
+      // 43b. Socket publish lock: real child creates empty `.doorbell-trial-claude.sock.lock`, gets SIGKILLed -> channel recovers!
+      const sockDirB = path.join(caseDir, 'ch-b');
+      fs.mkdirSync(sockDirB, { recursive: true, mode: 0o700 });
+      const sockLockPathB = path.join(sockDirB, '.doorbell-trial-claude.sock.lock');
+      const killerB = await spawnAndWaitReady([sockLockPathB, 'stay-empty']);
+      killerB.kill('SIGKILL');
+      await new Promise((r) => killerB.once('exit', r));
+      assert.equal(fs.statSync(sockLockPathB).size, 0, 'Precondition: empty socket publish lock left by SIGKILLed process');
+
+      const prevGrace = process.env.HYTHE_CHANNEL_INCOMPLETE_LOCK_GRACE_MS;
+      process.env.HYTHE_CHANNEL_INCOMPLETE_LOCK_GRACE_MS = '120';
+      let chB = null;
+      try {
+        chB = await createIsolatedTrialChannel({ dir: sockDirB });
+        assert.ok(fs.existsSync(chB.socketPath), 'Channel server must recover from SIGKILLed empty socket publish lock');
+      } finally {
+        if (prevGrace === undefined) delete process.env.HYTHE_CHANNEL_INCOMPLETE_LOCK_GRACE_MS;
+        else process.env.HYTHE_CHANNEL_INCOMPLETE_LOCK_GRACE_MS = prevGrace;
+        if (chB) await chB.stop();
+      }
+
+      // 43c. Competing live starter mid-publication MUST NOT be stolen from!
+      const dedupeFileC = path.join(caseDir, 'c-dedupe.json');
+      const svcLockPathC = `${dedupeFileC}.lock`;
+      const liveStarter = await spawnAndWaitReady([svcLockPathC, 'publish-after-delay', '120']);
+      try {
+        const competitor = new ServiceInstanceLock(dedupeFileC, { incompleteLockGraceMs: 450 });
+        assert.throws(() => competitor.acquire(), /already running/i, 'Live starter mid-publication must NOT be stolen');
+        const ownerJson = JSON.parse(fs.readFileSync(svcLockPathC, 'utf8'));
+        assert.equal(ownerJson.pid, liveStarter.pid, 'Live starter lock ownership must remain intact');
+      } finally {
+        liveStarter.kill('SIGKILL');
+        await new Promise((r) => liveStarter.once('exit', r));
+        try { fs.unlinkSync(svcLockPathC); } catch {}
+      }
+
+      // 43d. Injected write/fsync I/O failure during lock publication leaves ZERO lock and ZERO temp files!
+      const dirD = path.join(caseDir, 'lock-io-fail');
+      fs.mkdirSync(dirD, { recursive: true, mode: 0o700 });
+      const dedupeFileD = path.join(dirD, 'd-dedupe.json');
+      const badLock = new ServiceInstanceLock(dedupeFileD, {
+        fsOps: {
+          fsyncSync: () => {
+            throw new Error('INJECTED_LOCK_FSYNC_FAILURE');
+          },
+        },
+      });
+      assert.throws(() => badLock.acquire(), /INJECTED_LOCK_FSYNC_FAILURE/);
+      assert.deepEqual(fs.readdirSync(dirD), [], 'Failed lock publication must leave zero lock or temp files');
+    });
+
+    // =========================================================================
+    // CASE 44 (V5-3): Real CLI (`dist/trial-launcher.js`) positive finite endpoint readiness
+    // =========================================================================
+    await runCase(44, 'V5-3 real CLI enforces default channel endpoint readiness on failure and passes on healthy startup', async ({ caseDir }) => {
+      assert.ok(
+        Number.isInteger(DEFAULT_CHANNEL_ENDPOINT_WAIT_MS) && DEFAULT_CHANNEL_ENDPOINT_WAIT_MS > 0,
+        'DEFAULT_CHANNEL_ENDPOINT_WAIT_MS must be a positive finite integer',
+      );
+      const tpl = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'tpl'), waitReady: true });
+      await tpl.stop();
+
+      // 44a. Negative: run REAL `dist/trial-launcher.js` CLI WITHOUT `--wait-for-channel-ms` or env override
+      // against a benign alive fake Node host (`FAKE_HOST_SKIP_CHANNEL=1`) that never starts an endpoint.
+      const negDir = path.join(caseDir, 'cli-neg');
+      fs.mkdirSync(negDir, { recursive: true, mode: 0o700 });
+      const negSock = path.join(negDir, 'doorbell-trial-claude.sock');
+      const negRec = path.join(negDir, 'doorbell-trial-claude.launch.json');
+      const pidCaptureFile = path.join(negDir, 'host.pid');
+      const silentHost = path.join(negDir, 'silent-host.mjs');
+      fs.writeFileSync(
+        silentHost,
+        `
+        import fs from 'node:fs';
+        fs.writeFileSync(${JSON.stringify(pidCaptureFile)}, String(process.pid), 'utf8');
+        setInterval(() => {}, 10000);
+        `,
+        'utf8',
+      );
+      const negEnv = { ...process.env };
+      delete negEnv.HYTHE_CHANNEL_ENDPOINT_WAIT_MS;
+      const t0 = Date.now();
+      const negProc = spawn(
+        process.execPath,
+        [
+          TRIAL_LAUNCHER_DIST,
+          '--agent-id',
+          'doorbell-trial-claude',
+          '--socket',
+          negSock,
+          '--binding-record-file',
+          negRec,
+          '--settings-file',
+          tpl.trialBundle.settingsFile,
+          '--mcp-config-file',
+          tpl.trialBundle.mcpConfigFile,
+          '--launch-script-file',
+          tpl.trialBundle.launchScriptFile,
+          '--session-bin',
+          process.execPath,
+          '--session-prefix-arg',
+          silentHost,
+        ],
+        { stdio: ['ignore', 'pipe', 'pipe'], env: negEnv },
+      );
+      let negStderr = '';
+      negProc.stderr.on('data', (c) => (negStderr += c.toString('utf8')));
+      const negCode = await new Promise((resolve) => negProc.once('exit', (code) => resolve(code)));
+      const elapsedMs = Date.now() - t0;
+
+      assert.notEqual(negCode, 0, 'CLI must exit nonzero when endpoint never starts');
+      assert.match(negStderr, new RegExp(`Channel endpoint did not start within ${DEFAULT_CHANNEL_ENDPOINT_WAIT_MS}ms`, 'i'));
+      assert.ok(elapsedMs >= DEFAULT_CHANNEL_ENDPOINT_WAIT_MS - 300 && elapsedMs < DEFAULT_CHANNEL_ENDPOINT_WAIT_MS + 4000);
+      assert.ok(fs.existsSync(pidCaptureFile), 'Benign fake host must have been spawned');
+      const spawnedHostPid = Number(fs.readFileSync(pidCaptureFile, 'utf8').trim());
+      let hostAlive = true;
+      try {
+        process.kill(spawnedHostPid, 0);
+      } catch (err) {
+        if (err && err.code === 'ESRCH') hostAlive = false;
+      }
+      assert.equal(hostAlive, false, 'CLI must stop and reap child when endpoint readiness fails');
+      assert.equal(fs.existsSync(negRec), false, 'CLI must remove binding record when endpoint readiness fails');
+
+      // 44b. Positive: exact same real `dist/trial-launcher.js` CLI path where channel endpoint DOES start!
+      const posDir = path.join(caseDir, 'cli-pos');
+      fs.mkdirSync(posDir, { recursive: true, mode: 0o700 });
+      const posSock = path.join(posDir, 'doorbell-trial-claude.sock');
+      const posRec = path.join(posDir, 'doorbell-trial-claude.launch.json');
+      const posMcp = path.join(posDir, 'mcp-config.json');
+      const mcpObj = JSON.parse(fs.readFileSync(tpl.trialBundle.mcpConfigFile, 'utf8'));
+      mcpObj.mcpServers['hythe-doorbell-channel'].args = [
+        'node',
+        CHANNEL_SERVER_DIST,
+        '--agent-id',
+        'doorbell-trial-claude',
+        '--socket',
+        posSock,
+        '--binding-record-file',
+        posRec,
+        '--settings-file',
+        tpl.trialBundle.settingsFile,
+        '--mcp-config-file',
+        posMcp,
+        '--launch-script-file',
+        tpl.trialBundle.launchScriptFile,
+      ];
+      fs.writeFileSync(posMcp, JSON.stringify(mcpObj, null, 2) + '\n', { mode: 0o600 });
+
+      const posProc = spawn(
+        process.execPath,
+        [
+          TRIAL_LAUNCHER_DIST,
+          '--agent-id',
+          'doorbell-trial-claude',
+          '--socket',
+          posSock,
+          '--binding-record-file',
+          posRec,
+          '--settings-file',
+          tpl.trialBundle.settingsFile,
+          '--mcp-config-file',
+          posMcp,
+          '--launch-script-file',
+          tpl.trialBundle.launchScriptFile,
+          '--session-bin',
+          process.execPath,
+          '--session-prefix-arg',
+          FAKE_CLAUDE_HOST_SCRIPT,
+        ],
+        {
+          stdio: ['ignore', 'ignore', 'pipe'],
+          env: {
+            ...negEnv,
+            FAKE_HOST_HANDSHAKE: 'full',
+            FAKE_HOST_FRAMES_LOG: path.join(posDir, 'frames.jsonl'),
+          },
+        },
+      );
+      try {
+        assert.ok(
+          await waitFor(async () => {
+            const recRes = readLaunchBindingRecord(posRec);
+            if (!recRes.ok) return false;
+            try {
+              const st = await rawSignedSocketRequest({
+                socketPath: posSock,
+                method: 'GET',
+                urlPath: '/status',
+                sessionSecret: recRes.record.sessionSecret,
+              });
+              return st.statusCode === 200 && st.resAuthValid && st.json?.launchId === recRes.record.launchId;
+            } catch {
+              return false;
+            }
+          }, 6000),
+          'CLI positive path must launch session, verify bound endpoint, and serve signed /status',
+        );
+        const recRes = readLaunchBindingRecord(posRec);
+        assert.equal(recRes.ok, true);
+        assert.equal(recRes.record.supervisorPid, posProc.pid);
+        assert.ok(recRes.record.supervisorStartTimeTicks.length > 0);
+      } finally {
+        posProc.kill('SIGTERM');
+        await new Promise((r) => posProc.once('exit', r));
+      }
+      assert.equal(fs.existsSync(posRec), false, 'CLI SIGTERM must clean up binding record');
+      assert.equal(fs.existsSync(posSock), false, 'CLI SIGTERM must clean up channel socket');
+    });
+
+    // =========================================================================
+    // CASE 45 (V5-4): Ownership-verified rollback script (`src/rollback-trial.ts`) behavior tests
+    // =========================================================================
+    await runCase(45, 'V5-4 rollback script verifies UID/start-ticks, aborts on SIGTERM timeout, and preserves dedupe.json', async ({ caseDir }) => {
+      const tpl = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'tpl'), waitReady: true });
+      await tpl.stop();
+
+      // 45a. Negative: mismatched startTimeTicks OR mismatched UID -> refuses, sends 0 signals, removes NOTHING!
+      const dirA = path.join(caseDir, 'rb-mismatch');
+      fs.mkdirSync(dirA, { recursive: true, mode: 0o700 });
+      const dummyCfgA = path.join(dirA, 'wsl-direct-doorbell.json');
+      const dummyDirA = path.join(dirA, 'doorbell-trial');
+      fs.writeFileSync(dummyCfgA, '{}', 'utf8');
+      fs.mkdirSync(dummyDirA, { recursive: true });
+      const innocentChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000)'], { stdio: 'ignore' });
+      try {
+        const innocentInfo = readProcInfo(innocentChild.pid);
+        assert.ok(innocentInfo);
+        const recFileA = path.join(dirA, 'doorbell-trial-claude.launch.json');
+        writeLaunchBindingRecordAtomic(recFileA, {
+          ...tpl.record,
+          supervisorPid: innocentChild.pid,
+          supervisorStartTimeTicks: `${innocentInfo.startTimeTicks}999`, // deliberately wrong start ticks!
+          sessionPid: 999999999,
+          sessionStartTimeTicks: '1',
+        });
+
+        const resTicks = await runTrialRollback({
+          agentId: 'doorbell-trial-claude',
+          bindingRecordFile: recFileA,
+          removePaths: [dummyCfgA, dummyDirA],
+          stopTimeoutMs: 500,
+        });
+        assert.equal(resTicks.ok, false);
+        assert.equal(resTicks.reason, 'supervisor_start_time_mismatch');
+        assert.deepEqual(resTicks.removedPaths, []);
+        assert.ok(fs.existsSync(dummyCfgA) && fs.existsSync(dummyDirA), 'Must remove NOTHING on start-time mismatch');
+        process.kill(innocentChild.pid, 0); // innocent process still alive!
+
+        // Also test mismatched UID via readProcFn!
+        const resUid = await runTrialRollback({
+          agentId: 'doorbell-trial-claude',
+          bindingRecordFile: recFileA,
+          removePaths: [dummyCfgA, dummyDirA],
+          stopTimeoutMs: 500,
+          readProcFn: (pid) =>
+            pid === innocentChild.pid
+              ? { ...innocentInfo, uid: innocentInfo.uid + 1, startTimeTicks: `${innocentInfo.startTimeTicks}999` }
+              : null,
+        });
+        assert.equal(resUid.ok, false);
+        assert.equal(resUid.reason, 'supervisor_uid_mismatch');
+        assert.ok(fs.existsSync(dummyCfgA) && fs.existsSync(dummyDirA), 'Must remove NOTHING on UID mismatch');
+        process.kill(innocentChild.pid, 0);
+      } finally {
+        innocentChild.kill('SIGKILL');
+        await new Promise((r) => innocentChild.once('exit', r));
+      }
+
+      // 45b. Negative: throwaway supervisor ignoring SIGTERM -> CLI exits nonzero & skips removing config/templates!
+      const dirB = path.join(caseDir, 'rb-timeout');
+      fs.mkdirSync(dirB, { recursive: true, mode: 0o700 });
+      const dummyCfgB = path.join(dirB, 'wsl-direct-doorbell.json');
+      const dummyDirB = path.join(dirB, 'doorbell-trial');
+      fs.writeFileSync(dummyCfgB, '{}', 'utf8');
+      fs.mkdirSync(dummyDirB, { recursive: true });
+      const stubbornSup = path.join(dirB, 'trial-launcher.js');
+      fs.writeFileSync(
+        stubbornSup,
+        `
+        process.on('SIGTERM', () => {}); // deliberately ignore SIGTERM!
+        process.stdout.write('READY\\n');
+        setInterval(() => {}, 10000);
+        `,
+        'utf8',
+      );
+      const stubChild = spawn(process.execPath, [stubbornSup, '--agent-id', 'doorbell-trial-claude'], {
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      try {
+        await new Promise((resolve) => {
+          stubChild.stdout.on('data', (c) => {
+            if (c.toString('utf8').includes('READY')) resolve();
+          });
+        });
+        const stubInfo = readProcInfo(stubChild.pid);
+        assert.ok(stubInfo);
+        const recFileB = path.join(dirB, 'doorbell-trial-claude.launch.json');
+        writeLaunchBindingRecordAtomic(recFileB, {
+          ...tpl.record,
+          supervisorPid: stubChild.pid,
+          supervisorStartTimeTicks: stubInfo.startTimeTicks,
+          sessionPid: 999999999,
+          sessionStartTimeTicks: '1',
+          socketPath: path.join(dirB, 'doorbell-trial-claude.sock'),
+        });
+
+        const rbProc = spawn(
+          process.execPath,
+          [
+            ROLLBACK_TRIAL_DIST,
+            '--agent-id',
+            'doorbell-trial-claude',
+            '--binding-record-file',
+            recFileB,
+            '--socket',
+            path.join(dirB, 'doorbell-trial-claude.sock'),
+            '--stop-timeout-ms',
+            '350',
+            '--remove',
+            dummyCfgB,
+            '--remove',
+            dummyDirB,
+          ],
+          { stdio: ['ignore', 'pipe', 'pipe'] },
+        );
+        let rbOut = '';
+        rbProc.stdout.on('data', (c) => (rbOut += c.toString('utf8')));
+        const rbCode = await new Promise((resolve) => rbProc.once('exit', (code) => resolve(code)));
+        assert.notEqual(rbCode, 0, 'Rollback CLI must exit nonzero when supervisor ignores SIGTERM');
+        const rbJson = JSON.parse(rbOut.trim());
+        assert.equal(rbJson.ok, false);
+        assert.equal(rbJson.reason, 'shutdown_or_cleanup_timeout');
+        assert.ok(fs.existsSync(dummyCfgB) && fs.existsSync(dummyDirB), 'Must NOT remove config/templates after timeout');
+      } finally {
+        stubChild.kill('SIGKILL');
+        await new Promise((r) => stubChild.once('exit', r));
+      }
+
+      // 45c. Positive: real supervised launch -> rollback CLI stops supervisor & session, cleans record & socket,
+      // removes configured config/template paths, AND preserves dedupe.json!
+      const dirC = path.join(caseDir, 'rb-success');
+      fs.mkdirSync(dirC, { recursive: true, mode: 0o700 });
+      const sockC = path.join(dirC, 'doorbell-trial-claude.sock');
+      const recC = path.join(dirC, 'doorbell-trial-claude.launch.json');
+      const dedupeC = path.join(dirC, 'dedupe.json');
+      const dummyCfgC = path.join(dirC, 'wsl-direct-doorbell.json');
+      const dummyDirC = path.join(dirC, 'doorbell-trial');
+      const mcpC = path.join(dirC, 'mcp-config.json');
+      fs.writeFileSync(dedupeC, JSON.stringify({ sentinel: 'preserve-me' }), { mode: 0o600 });
+      fs.writeFileSync(dummyCfgC, '{}', 'utf8');
+      fs.mkdirSync(dummyDirC, { recursive: true });
+      const mcpObjC = JSON.parse(fs.readFileSync(tpl.trialBundle.mcpConfigFile, 'utf8'));
+      mcpObjC.mcpServers['hythe-doorbell-channel'].args = [
+        'node',
+        CHANNEL_SERVER_DIST,
+        '--agent-id',
+        'doorbell-trial-claude',
+        '--socket',
+        sockC,
+        '--binding-record-file',
+        recC,
+        '--settings-file',
+        tpl.trialBundle.settingsFile,
+        '--mcp-config-file',
+        mcpC,
+        '--launch-script-file',
+        tpl.trialBundle.launchScriptFile,
+      ];
+      fs.writeFileSync(mcpC, JSON.stringify(mcpObjC, null, 2) + '\n', { mode: 0o600 });
+
+      const supProcC = spawn(
+        process.execPath,
+        [
+          TRIAL_LAUNCHER_DIST,
+          '--agent-id',
+          'doorbell-trial-claude',
+          '--socket',
+          sockC,
+          '--binding-record-file',
+          recC,
+          '--settings-file',
+          tpl.trialBundle.settingsFile,
+          '--mcp-config-file',
+          mcpC,
+          '--launch-script-file',
+          tpl.trialBundle.launchScriptFile,
+          '--session-bin',
+          process.execPath,
+          '--session-prefix-arg',
+          FAKE_CLAUDE_HOST_SCRIPT,
+        ],
+        {
+          stdio: ['ignore', 'ignore', 'pipe'],
+          env: {
+            ...process.env,
+            FAKE_HOST_HANDSHAKE: 'full',
+            FAKE_HOST_FRAMES_LOG: path.join(dirC, 'frames.jsonl'),
+          },
+        },
+      );
+      try {
+        assert.ok(
+          await waitFor(() => readLaunchBindingRecord(recC).ok && fs.existsSync(sockC), 6000),
+          'Supervised launch must be up before rollback',
+        );
+        const activeRec = readLaunchBindingRecord(recC).record;
+
+        const rbOkProc = spawn(
+          process.execPath,
+          [
+            ROLLBACK_TRIAL_DIST,
+            '--agent-id',
+            'doorbell-trial-claude',
+            '--binding-record-file',
+            recC,
+            '--socket',
+            sockC,
+            '--stop-timeout-ms',
+            '4000',
+            '--remove',
+            dummyCfgC,
+            '--remove',
+            dummyDirC,
+            '--remove',
+            dedupeC, // explicitly verify safety guardrail refuses deleting dedupe.json!
+          ],
+          { stdio: ['ignore', 'pipe', 'pipe'] },
+        );
+        let rbOkOut = '';
+        rbOkProc.stdout.on('data', (c) => (rbOkOut += c.toString('utf8')));
+        const rbOkCode = await new Promise((resolve) => rbOkProc.once('exit', (code) => resolve(code)));
+        assert.equal(rbOkCode, 0, `Rollback CLI must succeed (out: ${rbOkOut})`);
+        const rbOkJson = JSON.parse(rbOkOut.trim());
+        assert.equal(rbOkJson.ok, true);
+        assert.equal(rbOkJson.reason, 'rolled_back_cleanly');
+
+        // Confirm supervisor exited, child exited, record & socket removed, config/template removed, dedupe.json PRESERVED!
+        for (const pid of [activeRec.supervisorPid, activeRec.sessionPid]) {
+          let alive = true;
+          try { process.kill(pid, 0); } catch (e) { if (e && e.code === 'ESRCH') alive = false; }
+          assert.equal(alive, false, `PID ${pid} must be stopped after rollback`);
+        }
+        assert.equal(fs.existsSync(recC), false, 'Binding record must be removed');
+        assert.equal(fs.existsSync(sockC), false, 'Channel socket must be removed');
+        assert.equal(fs.existsSync(dummyCfgC), false, 'Doorbell config must be removed after confirmed stop');
+        assert.equal(fs.existsSync(dummyDirC), false, 'Trial bundle dir must be removed after confirmed stop');
+        assert.equal(fs.existsSync(dedupeC), true, 'dedupe.json MUST be preserved by rollback');
+        assert.equal(JSON.parse(fs.readFileSync(dedupeC, 'utf8')).sentinel, 'preserve-me');
+      } finally {
+        try { supProcC.kill('SIGKILL'); } catch {}
+      }
+    });
+
+    // =========================================================================
+    // CASE 46 (V5-5): Post-rename chmod failure cleanup & replacement preservation
+    // =========================================================================
+    await runCase(46, 'V5-5 post-rename chmod failure cleans own record and never removes another launch replacement', async ({ caseDir }) => {
+      const tpl = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'tpl'), waitReady: true });
+      await tpl.stop();
+
+      // 46a. Inject chmodSync failure on the final post-rename chmod call!
+      const dirA = path.join(caseDir, 'chmod-fail');
+      fs.mkdirSync(dirA, { recursive: true, mode: 0o700 });
+      const recFileA = path.join(dirA, 'doorbell-trial-claude.launch.json');
+      const sockA = path.join(dirA, 'doorbell-trial-claude.sock');
+      let spawnedPidA = null;
+      let chmodCalls = 0;
+      const failLauncher = new TrialLaneLauncher({
+        agentId: 'doorbell-trial-claude',
+        socketPath: sockA,
+        bindingRecordFile: recFileA,
+        trialBundle: tpl.trialBundle,
+        sessionBin: process.execPath,
+        sessionPrefixArgs: [FAKE_CLAUDE_HOST_SCRIPT],
+        stdio: ['ignore', 'ignore', 'pipe'],
+        extraEnv: { FAKE_HOST_SKIP_CHANNEL: '1' },
+        beforePublishRecordHook: () => {
+          spawnedPidA = failLauncher.getChild()?.pid ?? null;
+        },
+        recordWriteFsOps: {
+          chmodSync: (p) => {
+            chmodCalls++;
+            assert.equal(p, recFileA, 'chmodSync override must fire on published final binding record');
+            assert.equal(fs.existsSync(recFileA), true, 'Final binding record must already exist after rename');
+            // Post-rename final chmod fails AFTER renameSync already published recFileA!
+            throw new Error('INJECTED_POST_RENAME_CHMOD_FAILURE');
+          },
+        },
+      });
+      await assert.rejects(() => failLauncher.start(), /INJECTED_POST_RENAME_CHMOD_FAILURE/);
+      assert.equal(chmodCalls, 1, 'Precondition: failure must have happened on post-rename chmod');
+      assert.ok(spawnedPidA && spawnedPidA > 0);
+      let aliveA = true;
+      try { process.kill(spawnedPidA, 0); } catch (e) { if (e && e.code === 'ESRCH') aliveA = false; }
+      assert.equal(aliveA, false, 'Spawned child must be stopped & reaped');
+      assert.equal(fs.existsSync(recFileA), false, 'Own published binding record must be cleaned after post-rename chmod failure');
+      assert.deepEqual(
+        fs.readdirSync(dirA).filter((n) => n.includes('.tmp.')),
+        [],
+        'Zero temp files may remain',
+      );
+
+      // 46b. Replacement preservation: another launch atomically replaces bindingRecordFile -> old launcher cleanup preserves replacement!
+      const dirB = path.join(caseDir, 'replace-preserve');
+      fs.mkdirSync(dirB, { recursive: true, mode: 0o700 });
+      const recFileB = path.join(dirB, 'doorbell-trial-claude.launch.json');
+      const sockB = path.join(dirB, 'doorbell-trial-claude.sock');
+      const launcher1 = new TrialLaneLauncher({
+        agentId: 'doorbell-trial-claude',
+        socketPath: sockB,
+        bindingRecordFile: recFileB,
+        trialBundle: tpl.trialBundle,
+        sessionBin: process.execPath,
+        sessionPrefixArgs: [FAKE_CLAUDE_HOST_SCRIPT],
+        stdio: ['ignore', 'ignore', 'pipe'],
+        extraEnv: { FAKE_HOST_SKIP_CHANNEL: '1' },
+        waitForChannelEndpointMs: 0,
+      });
+      const rec1 = await launcher1.start();
+      try {
+        const replacementLaunchId = crypto.randomUUID();
+        const replacementInode = writeLaunchBindingRecordAtomic(recFileB, {
+          ...rec1,
+          launchId: replacementLaunchId,
+        });
+        await launcher1.stop();
+        assert.equal(fs.existsSync(recFileB), true, 'Old launcher stop() MUST NOT delete replacement binding record');
+        const currentStat = fs.lstatSync(recFileB);
+        assert.equal(currentStat.ino, replacementInode.ino, 'Replacement inode must remain untouched');
+        const currentRec = readLaunchBindingRecord(recFileB);
+        assert.equal(currentRec.ok, true);
+        assert.equal(currentRec.record.launchId, replacementLaunchId);
+      } finally {
+        await launcher1.stop();
+      }
     });
 
     console.log(`\nALL ${results.length}/${results.length} CASES PASSED.`);

@@ -1,26 +1,71 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { readProcInfo } from './launch-binding.js';
+import { readProcInfo, type FileInodeIdentity } from './launch-binding.js';
 import type { DedupeRecord, DedupeStatus } from './types.js';
 
+interface DedupeFileFormat {
+  version: 2;
+  entries: Record<string, DedupeRecord>;
+}
+
+export const DEFAULT_DEDUPE_MAX_ENTRIES = 10_000;
+export const DEFAULT_DEDUPE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+export const DEFAULT_INCOMPLETE_LOCK_GRACE_MS = 1_500;
+
+export interface ServiceInstanceLockOptions {
+  /** Grace window before an unreadable/empty lock file may be treated as abandoned (default: 1500ms). */
+  incompleteLockGraceMs?: number;
+  /** Optional wait budget in ms when waiting for a competing live starter to finish publishing an incomplete lock (default: 2000ms). */
+  acquireWaitMs?: number;
+  /** Optional fs overrides for injected write/fsync failure tests. */
+  fsOps?: {
+    writeFileSync?: typeof fs.writeFileSync;
+    fsyncSync?: typeof fs.fsyncSync;
+  };
+}
+
 /**
- * Exclusive single-instance service lock (`${dedupeFile}.lock`, mode `0600` via `O_CREAT|O_EXCL`)
- * acquired BEFORE loading `DurableDedupeStore` (M3).
- * - Refuses a second concurrent service copy while the lock holder's `(pid, startTimeTicks)` is alive.
- * - Safely recovers a stale lock left behind by a crashed/killed service only after verifying
- *   the lock holder is dead/reused AND confirming `(dev, ino)` before unlink.
- * - `release()` removes ONLY the lock inode created by this instance.
+ * Crash-safe exclusive single-instance service lock (`${dedupeFile}.lock`, mode `0600`)
+ * acquired BEFORE loading `DurableDedupeStore` (M3 + V5-2).
+ *
+ * Crash-safe atomic publication protocol (V5-2):
+ * 1. Writes the COMPLETE owner JSON `{ pid, startTimeTicks, createdAt }` to a unique private
+ *    temp file (`O_CREAT|O_EXCL`, mode `0600`), calls `fsyncSync`, and closes `fd`.
+ * 2. Publishes atomically via `fs.linkSync(tmpPath, lockPath)` (POSIX atomic, fails `EEXIST`
+ *    if already present) and unlinks `tmpPath` in `finally` — eliminating any window where our
+ *    own lock exists empty or partially written!
+ * 3. If an external/crashed process left an unreadable/0-byte lock file behind:
+ *    - NEVER deletes it immediately (a competing live starter might still be writing it).
+ *    - Waits across `incompleteLockGraceMs`; ONLY if `(dev, ino, size, mtimeMs)` remain
+ *      unchanged and unreadable past the grace window AND owned by current UID does it
+ *      unlink that exact `(dev, ino)` as abandoned.
+ * 4. If a complete valid lock file exists with a live `(pid, startTimeTicks)`, refuses immediately.
+ * 5. `release()` unlinks ONLY the exact `(dev, ino)` created by this instance.
  */
 export class ServiceInstanceLock {
   private readonly lockPath: string;
-  private ownedInode: { dev: number; ino: number } | null = null;
+  private readonly incompleteLockGraceMs: number;
+  private readonly acquireWaitMs: number;
+  private readonly fsOps: ServiceInstanceLockOptions['fsOps'];
+  private ownedInode: FileInodeIdentity | null = null;
 
-  constructor(dedupeFilePath: string) {
+  constructor(dedupeFilePath: string, opts: ServiceInstanceLockOptions = {}) {
     this.lockPath = `${path.resolve(dedupeFilePath)}.lock`;
+    this.incompleteLockGraceMs = Math.max(50, opts.incompleteLockGraceMs ?? DEFAULT_INCOMPLETE_LOCK_GRACE_MS);
+    this.acquireWaitMs = Math.max(
+      this.incompleteLockGraceMs + 250,
+      opts.acquireWaitMs ?? 2_500,
+    );
+    this.fsOps = opts.fsOps;
   }
 
   public getLockPath(): string {
     return this.lockPath;
+  }
+
+  private sleepSync(ms: number): void {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(1, ms));
   }
 
   public acquire(): void {
@@ -30,60 +75,107 @@ export class ServiceInstanceLock {
     fs.chmodSync(dir, 0o700);
 
     const selfInfo = readProcInfo(process.pid);
-    const payload = JSON.stringify({
-      pid: process.pid,
-      startTimeTicks: selfInfo?.startTimeTicks ?? '',
-      createdAt: new Date().toISOString(),
-    });
+    const payload =
+      JSON.stringify({
+        pid: process.pid,
+        startTimeTicks: selfInfo?.startTimeTicks ?? '',
+        createdAt: new Date().toISOString(),
+      }) + '\n';
 
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        const fd = fs.openSync(
-          this.lockPath,
-          fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
-          0o600,
-        );
+    const writeFn = this.fsOps?.writeFileSync ?? fs.writeFileSync;
+    const fsyncFn = this.fsOps?.fsyncSync ?? fs.fsyncSync;
+
+    // 1. Fully write and fsync owner payload into a unique private temp file FIRST (V5-2).
+    const tmpPath = path.join(
+      dir,
+      `.svc-locktmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`,
+    );
+    let fd: number | null = null;
+    let tmpInode: FileInodeIdentity;
+    try {
+      fd = fs.openSync(
+        tmpPath,
+        fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
+        0o600,
+      );
+      writeFn(fd, payload, 'utf8');
+      fsyncFn(fd);
+      fs.closeSync(fd);
+      fd = null;
+      fs.chmodSync(tmpPath, 0o600);
+      const tmpStat = fs.lstatSync(tmpPath);
+      tmpInode = { dev: tmpStat.dev, ino: tmpStat.ino };
+    } catch (err) {
+      if (fd !== null) {
         try {
-          fs.writeFileSync(fd, payload + '\n', 'utf8');
-          fs.fsyncSync(fd);
-        } finally {
           fs.closeSync(fd);
+        } catch {
+          // ignore
         }
-        const st = fs.lstatSync(this.lockPath);
-        this.ownedInode = { dev: st.dev, ino: st.ino };
-        return;
-      } catch (err) {
-        const e = err as NodeJS.ErrnoException;
-        if (e.code !== 'EEXIST') throw err;
+      }
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+
+    const myUid = typeof process.getuid === 'function' ? process.getuid() : -1;
+    const deadline = Date.now() + this.acquireWaitMs;
+    let observedIncomplete: {
+      dev: number;
+      ino: number;
+      size: number;
+      mtimeMs: number;
+      firstSeenAt: number;
+    } | null = null;
+
+    try {
+      while (true) {
+        try {
+          // Atomic non-overwriting publication of the ALREADY-COMPLETE lock file!
+          fs.linkSync(tmpPath, this.lockPath);
+          this.ownedInode = tmpInode;
+          return;
+        } catch (err) {
+          const e = err as NodeJS.ErrnoException;
+          if (e.code !== 'EEXIST') throw err;
+        }
 
         let st: fs.Stats;
         try {
           st = fs.lstatSync(this.lockPath);
         } catch {
+          observedIncomplete = null;
           continue; // disappeared concurrently
         }
         if (st.isSymbolicLink() || !st.isFile()) {
           throw new Error(`Refusing to start: lock path is not a regular file (${this.lockPath})`);
         }
+        if (myUid !== -1 && st.uid !== myUid) {
+          throw new Error(`Refusing to start: lock path is owned by another UID (${this.lockPath})`);
+        }
 
+        let parsedValid = false;
         let holderPid = -1;
         let holderTicks = '';
         try {
-          const parsed = JSON.parse(fs.readFileSync(this.lockPath, 'utf8')) as {
-            pid?: unknown;
-            startTimeTicks?: unknown;
-          };
-          if (typeof parsed.pid === 'number' && Number.isInteger(parsed.pid)) {
-            holderPid = parsed.pid;
-          }
-          if (typeof parsed.startTimeTicks === 'string') {
-            holderTicks = parsed.startTimeTicks;
+          const raw = fs.readFileSync(this.lockPath, 'utf8');
+          if (raw.trim().length > 0) {
+            const parsed = JSON.parse(raw) as { pid?: unknown; startTimeTicks?: unknown };
+            if (typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+              holderPid = parsed.pid;
+              holderTicks = typeof parsed.startTimeTicks === 'string' ? parsed.startTimeTicks : '';
+              parsedValid = true;
+            }
           }
         } catch {
-          throw new Error(`Another doorbell service instance lock is unreadable (${this.lockPath})`);
+          parsedValid = false;
         }
 
-        if (holderPid > 0) {
+        if (parsedValid) {
+          observedIncomplete = null;
           const holderProc = readProcInfo(holderPid);
           const isAlive =
             holderProc !== null && (!holderTicks || holderProc.startTimeTicks === holderTicks);
@@ -92,21 +184,69 @@ export class ServiceInstanceLock {
               `Another doorbell service instance is already running (PID ${holderPid}, lock ${this.lockPath})`,
             );
           }
-        }
-
-        // Confirmed stale lock (holder dead or PID reused) -> verify inode before unlink.
-        const recheck = fs.lstatSync(this.lockPath);
-        if (recheck.dev === st.dev && recheck.ino === st.ino) {
+          // Confirmed dead/reused PID -> verify exact inode before unlink.
           try {
-            fs.unlinkSync(this.lockPath);
+            const recheck = fs.lstatSync(this.lockPath);
+            if (recheck.dev === st.dev && recheck.ino === st.ino) {
+              fs.unlinkSync(this.lockPath);
+            }
           } catch {
             // another starter cleaned it
           }
+          continue;
         }
+
+        // Unreadable / empty lock file: NEVER steal immediately (live starter may be publishing it).
+        const now = Date.now();
+        if (
+          !observedIncomplete ||
+          observedIncomplete.dev !== st.dev ||
+          observedIncomplete.ino !== st.ino ||
+          observedIncomplete.size !== st.size ||
+          observedIncomplete.mtimeMs !== st.mtimeMs
+        ) {
+          observedIncomplete = {
+            dev: st.dev,
+            ino: st.ino,
+            size: st.size,
+            mtimeMs: st.mtimeMs,
+            firstSeenAt: now,
+          };
+        }
+
+        const fileAgeMs = Math.max(now - st.mtimeMs, now - observedIncomplete.firstSeenAt);
+        const unchangedAcrossGrace = now - observedIncomplete.firstSeenAt >= this.incompleteLockGraceMs;
+        if (unchangedAcrossGrace && fileAgeMs >= this.incompleteLockGraceMs) {
+          // Proven abandoned incomplete lock (unchanged across full grace window) -> inode-checked unlink.
+          try {
+            const recheck = fs.lstatSync(this.lockPath);
+            if (
+              recheck.dev === st.dev &&
+              recheck.ino === st.ino &&
+              recheck.size === st.size &&
+              recheck.mtimeMs === st.mtimeMs
+            ) {
+              fs.unlinkSync(this.lockPath);
+              observedIncomplete = null;
+            }
+          } catch {
+            // disappeared concurrently
+          }
+          continue;
+        }
+
+        if (now >= deadline) {
+          throw new Error(`Another doorbell service instance lock is unreadable (${this.lockPath})`);
+        }
+        this.sleepSync(25);
+      }
+    } finally {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore
       }
     }
-
-    throw new Error(`Failed to acquire exclusive doorbell service lock at ${this.lockPath}`);
   }
 
   public release(): void {
@@ -123,14 +263,6 @@ export class ServiceInstanceLock {
     }
   }
 }
-
-interface DedupeFileFormat {
-  version: 2;
-  entries: Record<string, DedupeRecord>;
-}
-
-export const DEFAULT_DEDUPE_MAX_ENTRIES = 10_000;
-export const DEFAULT_DEDUPE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 
 export interface DurableDedupeOptions {
   /** Minimum age before a terminal (`replied` / `no_reply`) entry may be time-pruned (default: 30d). */
@@ -150,22 +282,11 @@ export function makeDedupeKey(tenantId: string, laneId: string, messageId: strin
 }
 
 function isPermanentProtectedStatus(status: DedupeStatus): boolean {
-  // F7 invariant: `unclear`, `in_progress`, and `awaiting_reply` tombstones are NEVER evicted
-  // by age OR capacity. Only already-stale `replied` / `no_reply` entries can ever be pruned.
   return status === 'unclear' || status === 'in_progress' || status === 'awaiting_reply';
 }
 
 /**
  * Durable deduplication + delivery/reply state store persisted atomically to disk.
- * - Composite key: `${tenantId}:${laneId}:${messageId}`.
- * - Writes `in_progress` durably (`tmp` + `fsync` + `rename`, mode `0600`) BEFORE delivery.
- * - On restart, any leftover `in_progress` entry is promoted to `unclear` and NEVER resent.
- * - Retention invariant (F7):
- *   1. `unclear`, `in_progress`, and `awaiting_reply` entries are NEVER evicted by age or cap.
- *   2. `replied` and `no_reply` entries are NEVER evicted while `nowMs - updatedAt <= protectedFreshnessMs`
- *      (`maxMessageAgeMs + maxFutureSkewMs`), and time-pruning uses `Math.max(retentionMs, protectedFreshnessMs + 1d)`.
- *   3. If non-evictable entries exceed `maxEntries`, soft overflow is preserved rather than
- *      dropping a no-resend tombstone or still-eligible entry (`capacityProtectedOverflow` reports it).
  */
 export class DurableDedupeStore {
   private readonly filePath: string;
@@ -217,11 +338,6 @@ export class DurableDedupeStore {
     return out;
   }
 
-  /**
-   * M4: Returns all `awaiting_reply` records PLUS `no_reply` records still within
-   * `lateReplyWatchMs` of `deliveredAt` so valid late replies still upgrade to `replied`
-   * without ever resending.
-   */
   public listWatchableForReply(nowMs: number, lateReplyWatchMs: number, laneId?: string): DedupeRecord[] {
     const out: DedupeRecord[] = [];
     for (const rec of this.entries.values()) {
@@ -311,6 +427,37 @@ export class DurableDedupeStore {
     return { ...rec };
   }
 
+  /**
+   * V5-1: Persists a durable suppression record when a catch-up candidate without local
+   * history already has credential-proven reply evidence in Hythe (never ringed).
+   */
+  public markAlreadyReplied(
+    tenantId: string,
+    laneId: string,
+    messageId: string,
+    sender: string,
+    replyMessageId: string,
+    nowMs: number = Date.now(),
+  ): DedupeRecord {
+    const key = makeDedupeKey(tenantId, laneId, messageId);
+    const rec: DedupeRecord = {
+      key,
+      tenantId,
+      laneId,
+      messageId,
+      sender,
+      status: 'replied',
+      updatedAt: nowMs,
+      replyMessageId,
+      repliedAt: nowMs,
+      reason: 'already_replied_before_catchup',
+    };
+    this.entries.set(key, rec);
+    this.prune(nowMs);
+    this.save();
+    return { ...rec };
+  }
+
   public markReplied(
     tenantId: string,
     laneId: string,
@@ -361,17 +508,12 @@ export class DurableDedupeStore {
     const timeCutoff = nowMs - this.retentionMs;
     const freshnessCutoff = nowMs - this.protectedFreshnessMs;
 
-    // 1. Time-based pruning: ONLY evict terminal `replied`/`no_reply` older than `retentionMs`.
-    //    `unclear`, `in_progress`, and `awaiting_reply` are NEVER evicted.
     for (const [key, entry] of this.entries) {
       if (!isPermanentProtectedStatus(entry.status) && entry.updatedAt < timeCutoff) {
         this.entries.delete(key);
       }
     }
 
-    // 2. Capacity pruning: ONLY evict `replied`/`no_reply` entries that are ALSO strictly older
-    //    than `protectedFreshnessMs` (guaranteed to fail the freshness gate even if re-seen).
-    //    Never evict `unclear` tombstones or still-fresh entries.
     if (this.entries.size > this.maxEntries) {
       const evictable = Array.from(this.entries.entries())
         .filter(([, e]) => !isPermanentProtectedStatus(e.status) && e.updatedAt < freshnessCutoff)
@@ -409,7 +551,6 @@ export class DurableDedupeStore {
           validStatuses.has(entry.status)
         ) {
           if (entry.status === 'in_progress') {
-            // Crash mid-delivery: promote durably to unclear and NEVER auto-resend.
             this.entries.set(key, {
               ...entry,
               key,

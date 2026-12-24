@@ -82,6 +82,8 @@ export interface ClaudeChannelServerOptions {
   writeTimeoutMs?: number;
   /** Optional test hook invoked immediately after stale liveness probe inside the lock (for R3 concurrency tests). */
   afterLivenessProbeHook?: () => Promise<void> | void;
+  /** Optional grace window in ms before an unreadable/empty socket publish lock may be recovered as abandoned (default: 1500ms — V5-2). */
+  incompleteLockGraceMs?: number;
 }
 
 export interface ChannelStatusPayload {
@@ -163,73 +165,182 @@ async function probeUnixSocketLiveness(
 }
 
 /**
- * Exclusive per-socket publication lock (`O_CREAT | O_EXCL` mode `0600` in the `0700` dir)
+ * Crash-safe exclusive per-socket publication lock (`tmp` + `fsync` + atomic `linkSync`)
  * that serializes stale-socket liveness probing, stale unlink, and atomic `linkSync`
- * publication so two concurrent starters can NEVER race and unlink a newly live socket (R3).
+ * publication so two concurrent starters can NEVER race and unlink a newly live socket (R3)
+ * AND a crash during lock creation can NEVER permanently block later starts (V5-2).
  */
 async function withExclusiveSocketPublishLock<T>(
   lockPath: string,
   fn: () => Promise<T>,
-  timeoutMs: number = 4_000,
+  opts: { timeoutMs?: number; incompleteLockGraceMs?: number } = {},
 ): Promise<T> {
+  const timeoutMs = opts.timeoutMs ?? 4_000;
+  const incompleteLockGraceMs = Math.max(50, opts.incompleteLockGraceMs ?? 1_500);
+  const dir = path.dirname(lockPath);
+  const myUid = typeof process.getuid === 'function' ? process.getuid() : -1;
+
   const selfProc = readProcInfo(process.pid);
-  const lockPayload = JSON.stringify({
-    pid: process.pid,
-    startTimeTicks: selfProc?.startTimeTicks ?? '',
-    createdAt: Date.now(),
-  });
+  const lockPayload =
+    JSON.stringify({
+      pid: process.pid,
+      startTimeTicks: selfProc?.startTimeTicks ?? '',
+      createdAt: Date.now(),
+    }) + '\n';
 
-  const deadline = Date.now() + timeoutMs;
-  let ownedLockInode: { dev: number; ino: number } | null = null;
-
-  while (Date.now() < deadline) {
-    try {
-      const fd = fs.openSync(
-        lockPath,
-        fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
-        0o600,
-      );
+  // 1. Write & fsync complete owner JSON into a private temp file BEFORE linking to lockPath (V5-2).
+  const tmpLockPath = path.join(
+    dir,
+    `.sock-locktmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`,
+  );
+  let fd: number | null = null;
+  let tmpInode: { dev: number; ino: number };
+  try {
+    fd = fs.openSync(
+      tmpLockPath,
+      fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
+      0o600,
+    );
+    fs.writeFileSync(fd, lockPayload, 'utf8');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    fs.chmodSync(tmpLockPath, 0o600);
+    const tmpStat = fs.lstatSync(tmpLockPath);
+    tmpInode = { dev: tmpStat.dev, ino: tmpStat.ino };
+  } catch (err) {
+    if (fd !== null) {
       try {
-        fs.writeFileSync(fd, lockPayload + '\n', 'utf8');
-      } finally {
         fs.closeSync(fd);
+      } catch {
+        // ignore
       }
-      const st = fs.lstatSync(lockPath);
-      ownedLockInode = { dev: st.dev, ino: st.ino };
-      break;
-    } catch (err) {
-      const e = err as NodeJS.ErrnoException;
-      if (e.code !== 'EEXIST') throw err;
+    }
+    try {
+      if (fs.existsSync(tmpLockPath)) fs.unlinkSync(tmpLockPath);
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
 
-      // Check if existing lock belongs to a dead/reused process; never steal a live lock!
+  const deadline = Date.now() + Math.max(timeoutMs, incompleteLockGraceMs + 500);
+  let ownedLockInode: { dev: number; ino: number } | null = null;
+  let observedIncomplete: {
+    dev: number;
+    ino: number;
+    size: number;
+    mtimeMs: number;
+    firstSeenAt: number;
+  } | null = null;
+
+  try {
+    while (Date.now() < deadline) {
+      try {
+        fs.linkSync(tmpLockPath, lockPath);
+        ownedLockInode = tmpInode;
+        break;
+      } catch (err) {
+        const e = err as NodeJS.ErrnoException;
+        if (e.code !== 'EEXIST') throw err;
+      }
+
       try {
         const st = fs.lstatSync(lockPath);
-        if (st.isFile() && !st.isSymbolicLink()) {
+        if (!st.isFile() || st.isSymbolicLink() || (myUid !== -1 && st.uid !== myUid)) {
+          throw new Error(`Unsafe socket publish lock path: ${lockPath}`);
+        }
+
+        let parsedValid = false;
+        let holderPid = -1;
+        let holderTicks = '';
+        try {
           const raw = fs.readFileSync(lockPath, 'utf8');
-          const parsed = JSON.parse(raw) as { pid?: number; startTimeTicks?: string };
-          if (typeof parsed.pid === 'number' && parsed.pid > 0) {
-            const holder = readProcInfo(parsed.pid);
-            const holderDead =
-              !holder ||
-              (parsed.startTimeTicks && holder.startTimeTicks !== parsed.startTimeTicks);
-            if (holderDead) {
-              const recheck = fs.lstatSync(lockPath);
-              if (recheck.dev === st.dev && recheck.ino === st.ino) {
-                try {
-                  fs.unlinkSync(lockPath);
-                } catch {
-                  // another waiter cleaned it
-                }
-                continue;
+          if (raw.trim().length > 0) {
+            const parsed = JSON.parse(raw) as { pid?: unknown; startTimeTicks?: unknown };
+            if (typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+              holderPid = parsed.pid;
+              holderTicks = typeof parsed.startTimeTicks === 'string' ? parsed.startTimeTicks : '';
+              parsedValid = true;
+            }
+          }
+        } catch {
+          parsedValid = false;
+        }
+
+        if (parsedValid) {
+          observedIncomplete = null;
+          const holder = readProcInfo(holderPid);
+          const holderDead = !holder || (holderTicks && holder.startTimeTicks !== holderTicks);
+          if (holderDead) {
+            const recheck = fs.lstatSync(lockPath);
+            if (recheck.dev === st.dev && recheck.ino === st.ino) {
+              try {
+                fs.unlinkSync(lockPath);
+              } catch {
+                // another waiter cleaned it
               }
+              continue;
+            }
+          }
+        } else {
+          // Incomplete/unreadable lock: NEVER steal immediately; wait across incompleteLockGraceMs.
+          const now = Date.now();
+          if (
+            !observedIncomplete ||
+            observedIncomplete.dev !== st.dev ||
+            observedIncomplete.ino !== st.ino ||
+            observedIncomplete.size !== st.size ||
+            observedIncomplete.mtimeMs !== st.mtimeMs
+          ) {
+            observedIncomplete = {
+              dev: st.dev,
+              ino: st.ino,
+              size: st.size,
+              mtimeMs: st.mtimeMs,
+              firstSeenAt: now,
+            };
+          }
+          const fileAgeMs = Math.max(now - st.mtimeMs, now - observedIncomplete.firstSeenAt);
+          if (
+            now - observedIncomplete.firstSeenAt >= incompleteLockGraceMs &&
+            fileAgeMs >= incompleteLockGraceMs
+          ) {
+            const recheck = fs.lstatSync(lockPath);
+            if (
+              recheck.dev === st.dev &&
+              recheck.ino === st.ino &&
+              recheck.size === st.size &&
+              recheck.mtimeMs === st.mtimeMs
+            ) {
+              try {
+                fs.unlinkSync(lockPath);
+              } catch {
+                // cleaned concurrently
+              }
+              observedIncomplete = null;
+              continue;
             }
           }
         }
-      } catch {
-        // transient read/parse while lock holder is writing — retry shortly
+      } catch (err) {
+        const e = err as NodeJS.ErrnoException;
+        if (e.code === 'ENOENT') {
+          observedIncomplete = null;
+          continue;
+        }
+        if (err instanceof Error && err.message.startsWith('Unsafe socket publish lock path')) {
+          throw err;
+        }
       }
 
       await new Promise((r) => setTimeout(r, 20));
+    }
+  } finally {
+    try {
+      if (fs.existsSync(tmpLockPath)) fs.unlinkSync(tmpLockPath);
+    } catch {
+      // ignore
     }
   }
 
@@ -375,7 +486,9 @@ export class ClaudeChannelMcpServer {
     fs.chmodSync(sockDir, 0o700);
     const lockPath = path.join(sockDir, `.${path.basename(this.opts.socketPath)}.lock`);
 
-    await withExclusiveSocketPublishLock(lockPath, async () => {
+    await withExclusiveSocketPublishLock(
+      lockPath,
+      async () => {
       if (fs.existsSync(this.opts.socketPath)) {
         const probedStat = fs.lstatSync(this.opts.socketPath);
         if (!probedStat.isSocket()) {
@@ -470,7 +583,9 @@ export class ClaudeChannelMcpServer {
 
       const createdStat = fs.lstatSync(this.opts.socketPath);
       this.ownedSocketInode = { dev: createdStat.dev, ino: createdStat.ino };
-    });
+      },
+      { incompleteLockGraceMs: this.opts.incompleteLockGraceMs },
+    );
 
     // 4. Bind MCP stdio transport + EOF/close/error revocation handlers (N2).
     this.input.setEncoding('utf8');
@@ -1040,6 +1155,11 @@ async function runCli(): Promise<void> {
     writeTimeoutRaw && Number.isFinite(Number(writeTimeoutRaw))
       ? Math.max(50, Number(writeTimeoutRaw))
       : undefined;
+  const incompleteLockGraceRaw = process.env.HYTHE_CHANNEL_INCOMPLETE_LOCK_GRACE_MS;
+  const incompleteLockGraceMs =
+    incompleteLockGraceRaw && Number.isFinite(Number(incompleteLockGraceRaw))
+      ? Math.max(50, Number(incompleteLockGraceRaw))
+      : undefined;
 
   const server = new ClaudeChannelMcpServer({
     agentId,
@@ -1050,6 +1170,7 @@ async function runCli(): Promise<void> {
     trialBundle: { settingsFile, mcpConfigFile, launchScriptFile },
     isBusy: busyFlagFile ? () => fs.existsSync(busyFlagFile) : undefined,
     writeTimeoutMs,
+    incompleteLockGraceMs,
   });
 
   const shutdown = async () => {
