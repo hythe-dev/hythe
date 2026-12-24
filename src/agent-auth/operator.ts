@@ -15,7 +15,7 @@ import {
 } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AgentCredentialStore } from './credential-store.js';
+import { AgentCredentialStore, parseStoredAllowedTools } from './credential-store.js';
 import type { AgentCredential, AgentPrincipal, AgentPrincipalPolicy } from './types.js';
 
 const TOOL_NAME = 'hythe-agent-auth-operator';
@@ -511,22 +511,11 @@ function readStatus(
        WHERE tenant_id = ? AND agent_id = ?`,
     ).get(options.tenantId, options.agentId) as any;
     if (policyRow) {
-      let allowedTools: string[] | null = null;
-      if (typeof policyRow.allowed_tools_json === 'string') {
-        try {
-          const parsed = JSON.parse(policyRow.allowed_tools_json);
-          if (Array.isArray(parsed) && parsed.every((t) => typeof t === 'string')) {
-            allowedTools = parsed;
-          }
-        } catch {
-          allowedTools = [];
-        }
-      }
       policyRecord = safePolicy({
         tenantId: policyRow.tenant_id,
         agentId: policyRow.agent_id,
         allowAgentOnlyAuth: policyRow.allow_agent_only_auth === 1,
-        allowedTools,
+        allowedTools: parseStoredAllowedTools(policyRow.allowed_tools_json),
         allowMessageHubWs: policyRow.allow_message_hub_ws !== 0,
         updatedAt: policyRow.updated_at,
         updatedBy: policyRow.updated_by,

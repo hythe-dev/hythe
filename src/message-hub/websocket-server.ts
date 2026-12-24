@@ -82,16 +82,27 @@ function authenticateMessageHubRequest(
     && (claimedAgentId.length > 100 || !/^[A-Za-z0-9_.:-]+$/.test(claimedAgentId))
   ) return null;
 
+  const hasRawApiKeyHeader = Object.prototype.hasOwnProperty.call(request.headers, 'x-api-key');
+  const hasRawAuthHeader = Object.prototype.hasOwnProperty.call(request.headers, 'authorization');
+  const hasRawApiKeyQuery = Array.from(query.keys()).some((k) => k.toLowerCase() === 'api_key');
+  const suppliedBaseCredential = hasRawApiKeyHeader || hasRawAuthHeader || hasRawApiKeyQuery;
+
   const authorization = headerValue(request, 'authorization') || '';
   const bearerKey = authorization.replace(/^Bearer\s+/i, '');
-  const providedKey = headerValue(request, 'x-api-key') || bearerKey || query.get('api_key') || '';
+  const rawApiKeyHeader = headerValue(request, 'x-api-key') || '';
+  const rawApiKeyQuery = query.get('api_key') || '';
+  const providedKey =
+    (rawApiKeyHeader.trim().length > 0 ? rawApiKeyHeader : '')
+    || (bearerKey.trim().length > 0 ? bearerKey : '')
+    || (rawApiKeyQuery.trim().length > 0 ? rawApiKeyQuery : '');
   const agentToken = headerValue(request, 'x-hythe-agent-key');
 
   // HYT-47 Option B: Narrow agent-only WebSocket auth (OFF BY DEFAULT).
-  // Applies ONLY when NO base API key / Authorization header was supplied,
-  // `HYTHE_ENABLE_AGENT_ONLY_AUTH=1`, AND the principal has BOTH
-  // `allowAgentOnlyAuth === true` AND `allowMessageHubWs === true`.
-  if (!providedKey && !authorization && agentToken != null) {
+  // Applies ONLY when NO base API key / Authorization header / api_key query was supplied
+  // (even empty/whitespace-only supplied base credentials NEVER fall back),
+  // `HYTHE_ENABLE_AGENT_ONLY_AUTH=1`, tenant is active in multi-tenant mode, AND the
+  // principal has BOTH `allowAgentOnlyAuth === true` AND `allowMessageHubWs === true`.
+  if (!suppliedBaseCredential && agentToken != null) {
     if (!isAgentOnlyAuthEnabled() || !credentialStore) return null;
     const validation = credentialStore.validateCredential({
       token: agentToken,
@@ -99,6 +110,13 @@ function authenticateMessageHubRequest(
     });
     if (!validation.valid) return null;
     if (claimedAgentId && claimedAgentId !== validation.principal.agentId) return null;
+    if (process.env.MULTI_TENANT_ENABLED === 'true') {
+      try {
+        if (!getTenantManager().getTenant(validation.principal.tenantId)) return null;
+      } catch {
+        return null;
+      }
+    }
     const policy = credentialStore.getPrincipalPolicy(
       validation.principal.tenantId,
       validation.principal.agentId,
@@ -300,6 +318,13 @@ export class MessageHubWebSocketServer extends EventEmitter {
   private isPrincipalActive(principal: MessageHubPrincipal): boolean {
     if (principal.baseAuth.kind === 'agent_key') {
       if (!isAgentOnlyAuthEnabled()) return false;
+      if (process.env.MULTI_TENANT_ENABLED === 'true') {
+        try {
+          if (!getTenantManager().getTenant(principal.tenantId)) return false;
+        } catch {
+          return false;
+        }
+      }
     }
     if (principal.baseAuth.kind === 'tenant_key') {
       try {
@@ -319,6 +344,7 @@ export class MessageHubWebSocketServer extends EventEmitter {
       if (policy && !policy.allowMessageHubWs) return false;
       if (policy?.allowedTools != null && !policy.allowedTools.includes('get_ai_messages')) return false;
       if (principal.baseAuth.kind === 'agent_key' && policy?.allowAgentOnlyAuth !== true) return false;
+      principal.allowedTools = policy?.allowedTools ? [...policy.allowedTools] : null;
     }
     if (principal.credentialId != null) {
       return Boolean(this.credentialStore?.isCredentialBindingActive({
@@ -335,13 +361,19 @@ export class MessageHubWebSocketServer extends EventEmitter {
   }
 
   private isClientActive(client: ConnectedClient): boolean {
-    return this.isPrincipalActive({
+    const principal: MessageHubPrincipal = {
       agentId: client.agentId,
       tenantId: client.tenantId,
       credentialId: client.credentialId,
       allowedTools: client.allowedTools,
       baseAuth: client.baseAuth,
-    });
+    };
+    const active = this.isPrincipalActive(principal);
+    if (active) {
+      // Refresh cached allowedTools from live policy so policy narrowing takes effect immediately.
+      client.allowedTools = principal.allowedTools ?? null;
+    }
+    return active;
   }
 
   private handleClientMessage(
@@ -574,17 +606,23 @@ export class MessageHubWebSocketServer extends EventEmitter {
            (event.targetAgentId && client.subscriptions.has(event.targetAgentId))));
       
       case 'agent.online':
-      case 'agent.offline':
-        // HYT-47 Option B: Do not leak other agents' online/offline status to
-        // policy-restricted principals whose allowlist excludes `get_agent_status`.
+      case 'agent.offline': {
+        // HYT-47 Option B (Fix Round 1 Finding 5): Evaluate presence authorization
+        // from the live principal policy so narrowing permissions immediately stops
+        // other-agent presence broadcasts on existing connections.
+        const currentPolicy = this.credentialStore?.getPrincipalPolicy(client.tenantId, client.agentId);
+        const effectiveAllowedTools = currentPolicy !== undefined
+          ? (currentPolicy?.allowedTools ?? null)
+          : (client.allowedTools ?? null);
         if (
-          client.allowedTools != null
-          && !client.allowedTools.includes('get_agent_status')
+          effectiveAllowedTools != null
+          && !effectiveAllowedTools.includes('get_agent_status')
           && event.agentId !== client.agentId
         ) {
           return false;
         }
         return event.tenantId === client.tenantId;
+      }
       
       case 'heartbeat':
         // Only notify the specific agent

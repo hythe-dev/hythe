@@ -745,6 +745,7 @@ export class NeuralMCPServer {
           + `[${messageType}, ${actualMessage.length} chars]`
         );
 
+        const httpSelectionMode = to === '*' ? 'broadcast' : 'direct';
         const messageId = await this.memoryManager.storeMessage(
           senderAgentId,
           targetAgentId,
@@ -752,9 +753,12 @@ export class NeuralMCPServer {
           messageType,
           messagePriority,
           {
+            deliveryMode: httpSelectionMode,
             original: {
               requestedFrom: requestedSender,
               requestedTo: to,
+              selectionMode: httpSelectionMode,
+              broadcast: to === '*',
             },
             attribution: messageAttribution(reqContext, from, senderAgentId),
           },
@@ -4238,6 +4242,15 @@ export class NeuralMCPServer {
           // sender. Recorded on every row, broadcast and capability sends too.
           const attribution = messageAttribution(context, args.from, senderAgentId);
 
+          // Authoritative direct-vs-fan-out provenance (HYT-47 Fix Round 1 Finding 4):
+          // Server-derived from the actual recipient-selection branch, never caller-supplied.
+          const selectionMode: 'direct' | 'broadcast' | 'capabilities' =
+            !broadcast && explicitTarget
+              ? 'direct'
+              : broadcast
+                ? 'broadcast'
+                : 'capabilities';
+
           const results: { to: string; messageId: string; deliveryStatus: 'queued' | 'delivered'; clientsNotified: number }[] = [];
 
           for (const targetAgentId of recipients) {
@@ -4251,9 +4264,13 @@ export class NeuralMCPServer {
               deliveryStatus: 'queued',
               tenantId,
               metadata: {
+                deliveryMode: selectionMode,
                 original: {
                   requestedFrom: requestedSenderAgentId,
                   requestedTo: explicitTarget || null,
+                  selectionMode,
+                  broadcast,
+                  ...(capSelector && capSelector.length > 0 ? { capabilities: [...capSelector] } : {}),
                 },
                 attribution,
               }

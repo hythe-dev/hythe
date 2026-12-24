@@ -9,11 +9,13 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import {
   DOORBELL_TRIAL_ALLOWED_TOOLS,
+  parseStoredAllowedTools,
   type AgentCredentialStore,
 } from '../src/agent-auth/index.js';
-import { runAgentAuthOperator } from '../src/agent-auth/operator.js';
+import { runAgentAuthOperator, runAgentAuthOperatorCli } from '../src/agent-auth/operator.js';
 import { MessageHubWebSocketServer } from '../src/message-hub/websocket-server.js';
 import { UnifiedToolSchemas } from '../src/shared/toolSchemas.js';
+import { getTenantManager } from '../src/tenant/index.js';
 import { NeuralMCPServer } from '../src/unified-neural-mcp-server.js';
 
 const REPO_ROOT = resolve(__dirname, '..');
@@ -675,11 +677,11 @@ describe('HYT-47 Option B: real-server agent-only auth, tool allowlist, reply_to
       expect(noRing.body.result?.isError).toBe(true);
       expect(JSON.parse(noRing.body.result.content[0].text).code).toBe('RING_NOT_FOUND');
 
-      // 2. Ring addressed to a different principal (`claude-hythe`) -> RING_NOT_ADDRESSED_TO_PRINCIPAL
+      // 2. Ring addressed to a different principal (`claude-hythe`) -> uniform RING_NOT_FOUND (no existence oracle)
       const otherRingId = await sendRingAsGrok('claude-hythe', 'Message meant for claude-hythe only');
       const wrongPrincipal = await callReply({ messageId: otherRingId, body: 'hijack attempt' });
       expect(wrongPrincipal.body.result?.isError).toBe(true);
-      expect(JSON.parse(wrongPrincipal.body.result.content[0].text).code).toBe('RING_NOT_ADDRESSED_TO_PRINCIPAL');
+      expect(JSON.parse(wrongPrincipal.body.result.content[0].text).code).toBe('RING_NOT_FOUND');
 
       // 3. Seed a real ring from `grok` -> `doorbell-trial-claude`
       const ringId = await sendRingAsGrok('doorbell-trial-claude', 'Please check status and reply once.');
@@ -789,28 +791,106 @@ describe('HYT-47 Option B: real-server agent-only auth, tool allowlist, reply_to
         (db.prepare('SELECT COUNT(*) AS c FROM ring_replies WHERE ring_message_id = ?').get(timeoutRingId) as any).c,
       ).toBe(1);
 
-      // 9. Broadcast (`*`) and archived rings are refused
-      const broadcastRes = await httpJson(h.baseUrl, '/mcp', {
-        method: 'POST',
-        headers: { 'X-API-Key': h.apiKey, 'X-Hythe-Agent-Key': h.tokens.grok },
-        body: {
-          jsonrpc: '2.0',
-          id: 101,
-          method: 'tools/call',
-          params: {
-            name: 'send_ai_message',
-            arguments: { from: 'grok', to: '*', content: 'Broadcast notice', messageType: 'info' },
+      // 9. Broadcast (`to: '*'`, `broadcast: true`, `to` + `broadcast: true`), capability fan-out, and legacy ambiguous provenance are refused!
+      // Register two real recipients with a shared capability so real `send_ai_message` fans out to both.
+      for (const regAgent of ['doorbell-trial-claude', 'claude-hythe']) {
+        const regRes = await httpJson(h.baseUrl, '/mcp', {
+          method: 'POST',
+          headers: { 'X-API-Key': h.apiKey },
+          body: {
+            jsonrpc: '2.0',
+            id: 102,
+            method: 'tools/call',
+            params: {
+              name: 'register_agent',
+              arguments: {
+                agentId: regAgent,
+                name: regAgent,
+                capabilities: ['optb-fanout-cap'],
+              },
+            },
           },
-        },
-      });
-      const broadcastId = JSON.parse(broadcastRes.body.result.content[0].text).messageIds?.[0]?.messageId;
-      if (broadcastId) {
-        const bReply = await callReply({ messageId: broadcastId, body: 'Should not reply to broadcast' });
-        expect(bReply.body.result?.isError).toBe(true);
-        expect(['RING_NOT_ADDRESSED_TO_PRINCIPAL', 'RING_BROADCAST_FORBIDDEN']).toContain(
-          JSON.parse(bReply.body.result.content[0].text).code,
-        );
+        });
+        expect(regRes.status).toBe(200);
+        expect(regRes.body.result?.isError).not.toBe(true);
       }
+
+      const sendRawAsGrok = async (args: Record<string, unknown>) => {
+        const res = await httpJson(h.baseUrl, '/mcp', {
+          method: 'POST',
+          headers: { 'X-API-Key': h.apiKey, 'X-Hythe-Agent-Key': h.tokens.grok },
+          body: {
+            jsonrpc: '2.0',
+            id: 103,
+            method: 'tools/call',
+            params: { name: 'send_ai_message', arguments: { from: 'grok', ...args } },
+          },
+        });
+        expect(res.status).toBe(200);
+        expect(res.body.result?.isError).not.toBe(true);
+        return JSON.parse(res.body.result.content[0].text);
+      };
+
+      // 9a. Explicit `to: '*'` broadcast
+      const starBroadcast = await sendRawAsGrok({ to: '*', content: 'Wildcard broadcast notice', messageType: 'task' });
+      const starCopy = starBroadcast.messageIds.find((m: any) => m.to === 'doorbell-trial-claude');
+      expect(starCopy?.messageId).toBeTruthy();
+      const starReply = await callReply({ messageId: starCopy.messageId, body: 'Should not reply to * broadcast' });
+      expect(starReply.body.result?.isError).toBe(true);
+      expect(JSON.parse(starReply.body.result.content[0].text).code).toBe('RING_BROADCAST_NOT_REPLYABLE');
+
+      // 9b. `broadcast: true` WITHOUT `to` (Finding 4!)
+      const boolBroadcast = await sendRawAsGrok({ broadcast: true, content: 'Boolean broadcast without to', messageType: 'task' });
+      expect(boolBroadcast.sentCount).toBeGreaterThanOrEqual(2);
+      const boolCopy = boolBroadcast.messageIds.find((m: any) => m.to === 'doorbell-trial-claude');
+      expect(boolCopy?.messageId).toBeTruthy();
+      const boolReply = await callReply({ messageId: boolCopy.messageId, body: 'Should not reply to broadcast:true' });
+      expect(boolReply.body.result?.isError).toBe(true);
+      expect(JSON.parse(boolReply.body.result.content[0].text).code).toBe('RING_BROADCAST_NOT_REPLYABLE');
+
+      // 9c. `broadcast: true` WITH `to` simultaneously (still fan-out!)
+      const mixedBroadcast = await sendRawAsGrok({ to: 'doorbell-trial-claude', broadcast: true, content: 'Mixed to + broadcast:true', messageType: 'task' });
+      const mixedCopy = mixedBroadcast.messageIds.find((m: any) => m.to === 'doorbell-trial-claude');
+      expect(mixedCopy?.messageId).toBeTruthy();
+      const mixedReply = await callReply({ messageId: mixedCopy.messageId, body: 'Should not reply to mixed broadcast' });
+      expect(mixedReply.body.result?.isError).toBe(true);
+      expect(JSON.parse(mixedReply.body.result.content[0].text).code).toBe('RING_BROADCAST_NOT_REPLYABLE');
+
+      // 9d. Capability fan-out (`toCapabilities`, Finding 4!)
+      const capFanout = await sendRawAsGrok({ toCapabilities: ['optb-fanout-cap'], content: 'Capability fanout task', messageType: 'task' });
+      expect(capFanout.sentCount).toBeGreaterThanOrEqual(2);
+      const capCopy = capFanout.messageIds.find((m: any) => m.to === 'doorbell-trial-claude');
+      expect(capCopy?.messageId).toBeTruthy();
+      const capReply = await callReply({ messageId: capCopy.messageId, body: 'Should not reply to capability fanout' });
+      expect(capReply.body.result?.isError).toBe(true);
+      expect(JSON.parse(capReply.body.result.content[0].text).code).toBe('RING_BROADCAST_NOT_REPLYABLE');
+
+      // 9e. Legacy row lacking provenance (`metadata = {}`) -> conservatively refused (`RING_PROVENANCE_AMBIGUOUS`)
+      const legacyAmbiguousId = await h.server.getMemoryManager().storeMessage(
+        'grok',
+        'doorbell-trial-claude',
+        'Legacy row with no provenance metadata',
+        'task',
+        'normal',
+        {},
+        'default',
+      );
+      const legacyAmbigReply = await callReply({ messageId: legacyAmbiguousId, body: 'Should refuse ambiguous legacy row' });
+      expect(legacyAmbigReply.body.result?.isError).toBe(true);
+      expect(JSON.parse(legacyAmbigReply.body.result.content[0].text).code).toBe('RING_PROVENANCE_AMBIGUOUS');
+
+      // 9f. Legacy row WITH explicit direct `original.requestedTo` -> allowed once
+      const legacyDirectId = await h.server.getMemoryManager().storeMessage(
+        'grok',
+        'doorbell-trial-claude',
+        'Legacy direct row with explicit requestedTo',
+        'task',
+        'normal',
+        { original: { requestedFrom: 'grok', requestedTo: 'doorbell-trial-claude' } },
+        'default',
+      );
+      const legacyDirectReply = await callReply({ messageId: legacyDirectId, body: 'Valid legacy direct reply' });
+      expect(legacyDirectReply.body.result?.isError).not.toBe(true);
     });
 
     it('standard mcp-stdio-http-bridge.cjs with ZERO base key has zero schema drift vs UnifiedToolSchemas and fixes get_entity_detail', async () => {
@@ -1004,8 +1084,366 @@ describe('HYT-47 Option B: real-server agent-only auth, tool allowlist, reply_to
           allowedTools: [...DOORBELL_TRIAL_ALLOWED_TOOLS].sort(),
           allowMessageHubWs: false,
         });
+
+        // Fix Round 1 Item 8: Verify the exact documented deploy CLI flags execute cleanly!
+        let stdoutBuf = '';
+        let stderrBuf = '';
+        const cliExit = runAgentAuthOperatorCli(
+          [
+            'set-policy',
+            '--db', cliDb,
+            '--tenant-id', 'default',
+            '--agent-id', 'doorbell-trial-claude',
+            '--actor', 'deploy-operator-test',
+            '--allow-agent-only-auth', 'true',
+            '--allow-message-hub-ws', 'false',
+            '--allow-tool', 'get_ai_messages',
+            '--allow-tool', 'get_message_detail',
+            '--allow-tool', 'search_entities',
+            '--allow-tool', 'get_entity_detail',
+            '--allow-tool', 'get_current_observation',
+            '--allow-tool', 'reply_to_ring',
+          ],
+          {
+            stdout: { write: (s: string) => { stdoutBuf += s; return true; } },
+            stderr: { write: (s: string) => { stderrBuf += s; return true; } },
+          },
+        );
+        expect(cliExit, `CLI stderr: ${stderrBuf}`).toBe(0);
+        const parsedCli = JSON.parse(stdoutBuf);
+        expect(parsedCli.outcome).toBe('applied');
+        expect(parsedCli.policy).toMatchObject({
+          allowAgentOnlyAuth: true,
+          allowedTools: [...DOORBELL_TRIAL_ALLOWED_TOOLS].sort(),
+          allowMessageHubWs: false,
+        });
       } finally {
         rmSync(cliDir, { recursive: true, force: true });
+      }
+    });
+
+    it('rejects empty and whitespace-only supplied base credentials without falling back on HTTP and WS (Finding 3)', async () => {
+      // HTTP empty/whitespace supplied base credentials -> ALL 401!
+      const httpCases: Array<{ label: string; path: string; headers: Record<string, string> }> = [
+        { label: 'empty x-api-key', path: '/mcp', headers: { 'X-API-Key': '', 'X-Hythe-Agent-Key': h.tokens.trial } },
+        { label: 'whitespace x-api-key', path: '/mcp', headers: { 'X-API-Key': '   ', 'X-Hythe-Agent-Key': h.tokens.trial } },
+        { label: 'empty Authorization', path: '/mcp', headers: { Authorization: '', 'X-Hythe-Agent-Key': h.tokens.trial } },
+        { label: 'whitespace Authorization', path: '/mcp', headers: { Authorization: '   ', 'X-Hythe-Agent-Key': h.tokens.trial } },
+        { label: 'empty Bearer Authorization', path: '/mcp', headers: { Authorization: 'Bearer   ', 'X-Hythe-Agent-Key': h.tokens.trial } },
+        { label: 'empty api_key query', path: '/mcp?api_key=', headers: { 'X-Hythe-Agent-Key': h.tokens.trial } },
+        { label: 'whitespace api_key query', path: '/mcp?api_key=%20%20', headers: { 'X-Hythe-Agent-Key': h.tokens.trial } },
+      ];
+      for (const [idx, c] of httpCases.entries()) {
+        const res = await httpJson(h.baseUrl, c.path, {
+          method: 'POST',
+          headers: { 'X-Forwarded-For': `127.0.0.${20 + idx}`, ...c.headers },
+          body: { jsonrpc: '2.0', id: 301 + idx, method: 'tools/list' },
+        });
+        expect(res.status, `HTTP ${c.label} must be 401`).toBe(401);
+      }
+
+      // WebSocket empty/whitespace supplied base credentials -> ALL rejected (401)!
+      const wsCases: Array<{ label: string; url: string; headers: Record<string, string> }> = [
+        { label: 'empty x-api-key', url: h.wsUrl, headers: { 'X-API-Key': '', 'X-Hythe-Agent-Key': h.tokens.trialWsAllowed, 'X-Neural-Agent-Id': 'doorbell-trial-ws' } },
+        { label: 'whitespace x-api-key', url: h.wsUrl, headers: { 'X-API-Key': '   ', 'X-Hythe-Agent-Key': h.tokens.trialWsAllowed, 'X-Neural-Agent-Id': 'doorbell-trial-ws' } },
+        { label: 'empty Authorization', url: h.wsUrl, headers: { Authorization: '', 'X-Hythe-Agent-Key': h.tokens.trialWsAllowed, 'X-Neural-Agent-Id': 'doorbell-trial-ws' } },
+        { label: 'whitespace Authorization', url: h.wsUrl, headers: { Authorization: '   ', 'X-Hythe-Agent-Key': h.tokens.trialWsAllowed, 'X-Neural-Agent-Id': 'doorbell-trial-ws' } },
+        { label: 'empty Bearer Authorization', url: h.wsUrl, headers: { Authorization: 'Bearer   ', 'X-Hythe-Agent-Key': h.tokens.trialWsAllowed, 'X-Neural-Agent-Id': 'doorbell-trial-ws' } },
+        { label: 'empty api_key query', url: `${h.wsUrl}?api_key=`, headers: { 'X-Hythe-Agent-Key': h.tokens.trialWsAllowed, 'X-Neural-Agent-Id': 'doorbell-trial-ws' } },
+        { label: 'whitespace api_key query', url: `${h.wsUrl}?api_key=%20%20`, headers: { 'X-Hythe-Agent-Key': h.tokens.trialWsAllowed, 'X-Neural-Agent-Id': 'doorbell-trial-ws' } },
+      ];
+      for (const c of wsCases) {
+        const rej = await expectWebSocketRejected(c.url, c.headers);
+        expect(rej, `WS ${c.label} must be rejected with 401`).toBe(401);
+      }
+    });
+
+    it('immediately enforces policy narrowing on an already-registered live WS connection (Finding 5)', async () => {
+      // Temporarily allow get_agent_status on doorbell-trial-ws, connect & register, confirm presence received,
+      // then narrow back to DOORBELL_TRIAL_ALLOWED_TOOLS and verify other-agent presence stops immediately!
+      h.store.setPrincipalPolicy({
+        tenantId: 'default',
+        agentId: 'doorbell-trial-ws',
+        allowAgentOnlyAuth: true,
+        allowedTools: [...DOORBELL_TRIAL_ALLOWED_TOOLS, 'get_agent_status'],
+        allowMessageHubWs: true,
+        actor: 'optb-test',
+      });
+      let wsConn: { socket: WebSocket; messages: any[] } | null = null;
+      try {
+        wsConn = await connectWebSocket(h.wsUrl, {
+          'X-Hythe-Agent-Key': h.tokens.trialWsAllowed,
+          'X-Neural-Agent-Id': 'doorbell-trial-ws',
+        });
+        await waitForWsMessage(wsConn, (m) => m.type === 'connection.welcome');
+        wsConn.socket.send(JSON.stringify({ type: 'register', agentId: 'doorbell-trial-ws' }));
+        await waitForWsMessage(wsConn, (m) => m.type === 'registration.success');
+
+        // Before narrowing: presence event for another agent IS delivered
+        wsConn.messages.length = 0;
+        h.hub.broadcastEvent({
+          type: 'agent.online',
+          agentId: 'grok',
+          tenantId: 'default',
+          timestamp: new Date().toISOString(),
+        });
+        const gotOnline = await waitForWsMessage(wsConn, (m) => m.type === 'agent.online' && m.agentId === 'grok');
+        expect(gotOnline.agentId).toBe('grok');
+
+        // Narrow policy to remove get_agent_status while keeping allowMessageHubWs=true
+        h.store.setPrincipalPolicy({
+          tenantId: 'default',
+          agentId: 'doorbell-trial-ws',
+          allowAgentOnlyAuth: true,
+          allowedTools: [...DOORBELL_TRIAL_ALLOWED_TOOLS],
+          allowMessageHubWs: true,
+          actor: 'optb-test',
+        });
+
+        wsConn.messages.length = 0;
+        h.hub.broadcastEvent({
+          type: 'agent.online',
+          agentId: 'grok',
+          tenantId: 'default',
+          timestamp: new Date().toISOString(),
+        });
+        await new Promise((r) => setTimeout(r, 150));
+        expect(
+          wsConn.messages.filter((m) => (m.type === 'agent.online' || m.type === 'agent.offline') && m.agentId === 'grok'),
+        ).toHaveLength(0);
+      } finally {
+        await closeWs(wsConn?.socket);
+        h.store.setPrincipalPolicy({
+          tenantId: 'default',
+          agentId: 'doorbell-trial-ws',
+          allowAgentOnlyAuth: true,
+          allowedTools: [...DOORBELL_TRIAL_ALLOWED_TOOLS],
+          allowMessageHubWs: true,
+          actor: 'optb-test',
+        });
+      }
+    });
+
+    it('fails closed (deny-all) on malformed stored policy arrays like [7] or mixed arrays while keeping SQL NULL unrestricted (Finding 6)', async () => {
+      expect(parseStoredAllowedTools(null)).toBeNull();
+      expect(parseStoredAllowedTools(undefined)).toBeNull();
+      expect(parseStoredAllowedTools('[7]')).toEqual([]);
+      expect(parseStoredAllowedTools('["get_ai_messages", 7]')).toEqual([]);
+      expect(parseStoredAllowedTools('[]')).toEqual([]);
+      expect(parseStoredAllowedTools('{"not":"array"}')).toEqual([]);
+      expect(parseStoredAllowedTools('invalid-json')).toEqual([]);
+
+      const db = h.server.getMemoryManager().getDb();
+      h.store.ensurePrincipal({
+        tenantId: 'default',
+        agentId: 'malformed-policy-agent',
+        enforcementState: 'enforced',
+        createdBy: 'optb-test',
+      });
+      const malTok = h.store.issueCredential({
+        tenantId: 'default',
+        agentId: 'malformed-policy-agent',
+        scopes: ['agent:self', 'message:read', 'message:send', 'memory:read'],
+        createdBy: 'optb-test',
+      }).token;
+      h.store.setPrincipalPolicy({
+        tenantId: 'default',
+        agentId: 'malformed-policy-agent',
+        allowAgentOnlyAuth: true,
+        allowedTools: [...DOORBELL_TRIAL_ALLOWED_TOOLS],
+        allowMessageHubWs: false,
+        actor: 'optb-test',
+      });
+
+      // Inject malformed numeric and mixed arrays directly in SQLite (bypassing setter)
+      for (const badJson of ['[7]', '["get_ai_messages", 7]']) {
+        db.prepare(
+          `UPDATE agent_principal_policies SET allowed_tools_json = ? WHERE tenant_id = 'default' AND agent_id = 'malformed-policy-agent'`,
+        ).run(badJson);
+
+        const readPolicy = h.store.getPrincipalPolicy('default', 'malformed-policy-agent');
+        expect(readPolicy?.allowedTools, `Store must map ${badJson} to [] deny-all, never null`).toEqual([]);
+
+        const listRes = await httpJson(h.baseUrl, '/mcp', {
+          method: 'POST',
+          headers: { 'X-Hythe-Agent-Key': malTok },
+          body: { jsonrpc: '2.0', id: 401, method: 'tools/list' },
+        });
+        expect(listRes.status).toBe(200);
+        expect(listRes.body.result.tools).toEqual([]);
+
+        const sendRes = await httpJson(h.baseUrl, '/mcp', {
+          method: 'POST',
+          headers: { 'X-Hythe-Agent-Key': malTok },
+          body: {
+            jsonrpc: '2.0',
+            id: 402,
+            method: 'tools/call',
+            params: { name: 'send_ai_message', arguments: { to: 'grok', content: 'must fail closed' } },
+          },
+        });
+        expect(sendRes.body.result?.isError).toBe(true);
+        expect(sendRes.body.result?.structuredContent?.code).toBe('AGENT_TOOL_NOT_ALLOWED');
+
+        const readRes = await httpJson(h.baseUrl, '/mcp', {
+          method: 'POST',
+          headers: { 'X-Hythe-Agent-Key': malTok },
+          body: {
+            jsonrpc: '2.0',
+            id: 403,
+            method: 'tools/call',
+            params: { name: 'get_ai_messages', arguments: {} },
+          },
+        });
+        expect(readRes.body.result?.isError).toBe(true);
+        expect(readRes.body.result?.structuredContent?.code).toBe('AGENT_TOOL_NOT_ALLOWED');
+
+        // Verify shared parser in operator `status` also reports [] (never null)!
+        const opDir = mkdtempSync(join(tmpdir(), 'hythe-optb-badpol-'));
+        try {
+          const opDbPath = join(opDir, 'badpol.db');
+          await db.backup(opDbPath);
+          const opStatus = runAgentAuthOperator({
+            operation: 'status',
+            dbPath: opDbPath,
+            tenantId: 'default',
+            agentId: 'malformed-policy-agent',
+          });
+          expect(opStatus.policy?.allowedTools).toEqual([]);
+        } finally {
+          rmSync(opDir, { recursive: true, force: true });
+        }
+      }
+    });
+  });
+
+  describe('multi-tenant deletion lifecycle (Finding 1)', () => {
+    const prevMultiTenant = process.env.MULTI_TENANT_ENABLED;
+    let tenantDir: string;
+    let h: RealServerHarness;
+
+    beforeAll(async () => {
+      tenantDir = mkdtempSync(join(tmpdir(), 'hythe-optb-mt-'));
+      process.env.MULTI_TENANT_ENABLED = 'true';
+      const tm = getTenantManager(join(tenantDir, 'tenants.db'));
+      if (tm.getTenant('optb-ephemeral-tenant')) {
+        tm.deleteTenant('optb-ephemeral-tenant');
+      }
+      h = await startRealHarness({ enableAgentOnlyAuth: true });
+    });
+
+    afterAll(async () => {
+      await h?.close();
+      try {
+        const tm = getTenantManager();
+        if (tm.getTenant('optb-ephemeral-tenant')) {
+          tm.deleteTenant('optb-ephemeral-tenant');
+        }
+      } catch {
+        // ignore
+      }
+      if (prevMultiTenant === undefined) delete process.env.MULTI_TENANT_ENABLED;
+      else process.env.MULTI_TENANT_ENABLED = prevMultiTenant;
+      rmSync(tenantDir, { recursive: true, force: true });
+    });
+
+    it('fails closed on HTTP, fresh WS upgrade, and already-connected WS immediately after tenant deletion', async () => {
+      const tm = getTenantManager();
+      const tenantId = 'optb-ephemeral-tenant';
+      tm.createTenant({ id: tenantId, name: 'Ephemeral Option B Tenant' });
+
+      h.store.ensurePrincipal({
+        tenantId,
+        agentId: 'mt-lane',
+        enforcementState: 'enforced',
+        createdBy: 'optb-test',
+      });
+      const mtToken = h.store.issueCredential({
+        tenantId,
+        agentId: 'mt-lane',
+        scopes: ['agent:self', 'message:read', 'message:send', 'memory:read'],
+        createdBy: 'optb-test',
+      }).token;
+      h.store.setPrincipalPolicy({
+        tenantId,
+        agentId: 'mt-lane',
+        allowAgentOnlyAuth: true,
+        allowedTools: [...DOORBELL_TRIAL_ALLOWED_TOOLS],
+        allowMessageHubWs: true,
+        actor: 'optb-test',
+      });
+      const ringId = await h.server.getMemoryManager().storeMessage(
+        'mt-sender',
+        'mt-lane',
+        'Tenant-scoped synthetic message',
+        'task',
+        'normal',
+        { deliveryMode: 'direct', original: { requestedFrom: 'mt-sender', requestedTo: 'mt-lane', selectionMode: 'direct' } },
+        tenantId,
+      );
+
+      // Before deletion: HTTP whoami, HTTP MCP read, and WS connection all succeed
+      const whoamiBefore = await httpJson(h.baseUrl, '/agent/whoami', {
+        headers: { 'X-Hythe-Agent-Key': mtToken, 'X-Hythe-Agent-Id': 'mt-lane' },
+      });
+      expect(whoamiBefore.status).toBe(200);
+      expect(whoamiBefore.body.tenantId).toBe(tenantId);
+
+      const wsConn = await connectWebSocket(h.wsUrl, {
+        'X-Hythe-Agent-Key': mtToken,
+        'X-Neural-Agent-Id': 'mt-lane',
+      });
+      try {
+        await waitForWsMessage(wsConn, (m) => m.type === 'connection.welcome');
+        wsConn.socket.send(JSON.stringify({ type: 'register', agentId: 'mt-lane' }));
+        await waitForWsMessage(wsConn, (m) => m.type === 'registration.success');
+        wsConn.messages.length = 0;
+
+        // Delete the tenant!
+        expect(tm.deleteTenant(tenantId)).toBe(true);
+        expect(tm.getTenant(tenantId)).toBeNull();
+
+        // 1. HTTP /agent/whoami -> 401 TENANT_NOT_FOUND
+        const whoamiAfter = await httpJson(h.baseUrl, '/agent/whoami', {
+          headers: { 'X-Hythe-Agent-Key': mtToken, 'X-Hythe-Agent-Id': 'mt-lane' },
+        });
+        expect(whoamiAfter.status).toBe(401);
+        expect(whoamiAfter.body?.code).toBe('TENANT_NOT_FOUND');
+
+        // 2. HTTP /mcp get_ai_messages -> 401 (deleted tenant's data cannot be read)
+        const readAfter = await httpJson(h.baseUrl, '/mcp', {
+          method: 'POST',
+          headers: { 'X-Hythe-Agent-Key': mtToken, 'X-Hythe-Agent-Id': 'mt-lane' },
+          body: {
+            jsonrpc: '2.0',
+            id: 501,
+            method: 'tools/call',
+            params: { name: 'get_ai_messages', arguments: { agentId: 'mt-lane', markAsRead: false } },
+          },
+        });
+        expect(readAfter.status).toBe(401);
+
+        // 3. Fresh WS upgrade -> rejected (401)
+        const freshWsRej = await expectWebSocketRejected(h.wsUrl, {
+          'X-Hythe-Agent-Key': mtToken,
+          'X-Neural-Agent-Id': 'mt-lane',
+        });
+        expect(freshWsRej).toBe(401);
+
+        // 4. Already-connected WS -> closed and receives ZERO mail frames on broadcast!
+        h.hub.broadcastEvent({
+          type: 'message.new',
+          tenantId,
+          targetAgentId: 'mt-lane',
+          agentId: 'mt-sender',
+          messageId: ringId,
+          timestamp: new Date().toISOString(),
+        });
+        await new Promise((r) => setTimeout(r, 120));
+        expect(wsConn.socket.readyState).not.toBe(WebSocket.OPEN);
+        expect(wsConn.messages.filter((m) => m.messageId === ringId)).toHaveLength(0);
+      } finally {
+        await closeWs(wsConn.socket);
       }
     });
   });

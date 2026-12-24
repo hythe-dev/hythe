@@ -350,12 +350,16 @@ export function validateTrialLaneBundle(input: {
         errors.push('mcpConfig hythe server must invoke mcp-stdio-http-bridge.cjs (Option B server-enforced limits)');
       }
 
-      // Option B: Trial lane MUST NOT receive the shared base API key or any inline raw secrets!
+      // Option B: Trial lane MUST NOT receive the shared base API key (or any deployment-key alias / raw secret)!
       const forbiddenSecretKeys = [
         'API_KEY',
+        'NEURAL_API_KEY',
+        'ADMIN_API_KEY',
         'HYTHE_API_KEY',
         'ENGRAM_API_KEY',
         'HYTHE_API_KEY_FILE',
+        'NEURAL_API_KEY_FILE',
+        'ENGRAM_API_KEY_FILE',
         'HYTHE_AGENT_KEY',
         'HYTHE_AGENT_TOKEN',
       ];

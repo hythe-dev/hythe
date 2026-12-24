@@ -245,11 +245,19 @@ async function createIsolatedTrialChannel({
     '-u',
     'API_KEY',
     '-u',
+    'NEURAL_API_KEY',
+    '-u',
+    'ADMIN_API_KEY',
+    '-u',
     'HYTHE_API_KEY',
     '-u',
     'ENGRAM_API_KEY',
     '-u',
     'HYTHE_API_KEY_FILE',
+    '-u',
+    'NEURAL_API_KEY_FILE',
+    '-u',
+    'ENGRAM_API_KEY_FILE',
     '-u',
     'HYTHE_AGENT_KEY',
     '-u',
@@ -5686,6 +5694,27 @@ while True:
         false,
         'Inline secret env vars in mcp-config MUST be rejected',
       );
+
+      // Finding 2 (Fix Round 1): Deployment-key alias NEURAL_API_KEY & ADMIN_API_KEY / key-file vars MUST be rejected in both env and args!
+      for (const aliasVar of ['NEURAL_API_KEY', 'ADMIN_API_KEY', 'NEURAL_API_KEY_FILE', 'ENGRAM_API_KEY_FILE']) {
+        const inlineAliasMcp = structuredClone(baseMcp);
+        inlineAliasMcp.mcpServers.hythe.env = { [aliasVar]: 'synthetic-fixture-only' };
+        assert.equal(
+          validateTrialLaneBundle({ settings: baseSettings, mcpConfig: inlineAliasMcp, launchScript: baseLaunch, expectedAgentId: 'doorbell-trial-claude' }).valid,
+          false,
+          `Inline ${aliasVar} in mcp-config env MUST be rejected`,
+        );
+
+        const argAliasMcp = structuredClone(baseMcp);
+        argAliasMcp.mcpServers.hythe.args.splice(argAliasMcp.mcpServers.hythe.args.indexOf('node'), 0, `${aliasVar}=synthetic-fixture-only`);
+        assert.equal(
+          validateTrialLaneBundle({ settings: baseSettings, mcpConfig: argAliasMcp, launchScript: baseLaunch, expectedAgentId: 'doorbell-trial-claude' }).valid,
+          false,
+          `Inline ${aliasVar}=... in mcp-config args MUST be rejected`,
+        );
+      }
+      assert.ok(STRIPPED_SESSION_SECRET_ENV_VARS.includes('NEURAL_API_KEY'), 'NEURAL_API_KEY must be in STRIPPED_SESSION_SECRET_ENV_VARS');
+      assert.ok(STRIPPED_SESSION_SECRET_ENV_VARS.includes('ADMIN_API_KEY'), 'ADMIN_API_KEY must be in STRIPPED_SESSION_SECRET_ENV_VARS');
 
       const wrongAgentMcp = structuredClone(baseMcp);
       wrongAgentMcp.mcpServers.hythe.args = wrongAgentMcp.mcpServers.hythe.args.map((a) =>

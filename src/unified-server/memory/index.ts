@@ -3066,8 +3066,8 @@ export class MemoryManager {
         ok: false;
         code:
           | 'RING_NOT_FOUND'
-          | 'RING_NOT_ADDRESSED_TO_PRINCIPAL'
           | 'RING_BROADCAST_NOT_REPLYABLE'
+          | 'RING_PROVENANCE_AMBIGUOUS'
           | 'RING_NOT_ACTIVE'
           | 'RING_INVALID_SENDER'
           | 'RING_ALREADY_REPLIED';
@@ -3097,32 +3097,26 @@ export class MemoryManager {
         return {
           ok: false as const,
           code: 'RING_NOT_FOUND' as const,
-          message: `Ring message not found: ${ringMessageId}`,
+          message: `Ring message not found or not addressed to principal ${laneAgentId}: ${ringMessageId}`,
+        };
+      }
+
+      if (ringRow.to_agent === '*') {
+        return {
+          ok: false as const,
+          code: 'RING_BROADCAST_NOT_REPLYABLE' as const,
+          message: `Broadcast or capability fan-out message ${ringMessageId} cannot be answered via reply_to_ring`,
         };
       }
 
       const ringToCanonical = this.resolveMailboxAddress(ringRow.to_agent, tenantId);
-      if (ringRow.to_agent === '*' || (!laneAliases.has(ringRow.to_agent) && ringToCanonical !== canonicalLane)) {
+      if (!laneAliases.has(ringRow.to_agent) && ringToCanonical !== canonicalLane) {
+        // Uniform error code (HYT-47 Fix Round 1 Item 9): do not disclose whether a
+        // message ID exists in another agent's mailbox within the same tenant.
         return {
           ok: false as const,
-          code: 'RING_NOT_ADDRESSED_TO_PRINCIPAL' as const,
-          message: `Message ${ringMessageId} is not addressed to principal ${laneAgentId}`,
-        };
-      }
-
-      let ringMeta: any = null;
-      if (typeof ringRow.metadata === 'string' && ringRow.metadata.trim()) {
-        try {
-          ringMeta = JSON.parse(ringRow.metadata);
-        } catch {
-          ringMeta = null;
-        }
-      }
-      if (ringMeta?.original?.requestedTo === '*') {
-        return {
-          ok: false as const,
-          code: 'RING_BROADCAST_NOT_REPLYABLE' as const,
-          message: `Broadcast message ${ringMessageId} cannot be answered via reply_to_ring`,
+          code: 'RING_NOT_FOUND' as const,
+          message: `Ring message not found or not addressed to principal ${laneAgentId}: ${ringMessageId}`,
         };
       }
 
@@ -3141,6 +3135,57 @@ export class MemoryManager {
           code: 'RING_INVALID_SENDER' as const,
           message: `Ring message ${ringMessageId} does not have a valid non-self sender`,
         };
+      }
+
+      // HYT-47 Fix Round 1 Finding 4: Authoritative direct-vs-fan-out provenance check.
+      // Reject explicit broadcast/capability fan-out rows AND conservatively refuse legacy
+      // rows that lack direct-recipient provenance (such as `requestedTo: null` or missing metadata).
+      let ringMeta: any = null;
+      if (typeof ringRow.metadata === 'string' && ringRow.metadata.trim()) {
+        try {
+          ringMeta = JSON.parse(ringRow.metadata);
+        } catch {
+          ringMeta = null;
+        }
+      }
+      const deliveryMode = ringMeta?.deliveryMode ?? ringMeta?.original?.selectionMode;
+      const requestedTo = ringMeta?.original?.requestedTo;
+      if (
+        deliveryMode === 'broadcast'
+        || deliveryMode === 'capabilities'
+        || ringMeta?.original?.broadcast === true
+        || requestedTo === '*'
+        || (Array.isArray(ringMeta?.original?.capabilities) && ringMeta.original.capabilities.length > 0)
+      ) {
+        return {
+          ok: false as const,
+          code: 'RING_BROADCAST_NOT_REPLYABLE' as const,
+          message: `Broadcast or capability fan-out message ${ringMessageId} cannot be answered via reply_to_ring`,
+        };
+      }
+      if (deliveryMode !== undefined) {
+        if (deliveryMode !== 'direct') {
+          return {
+            ok: false as const,
+            code: 'RING_PROVENANCE_AMBIGUOUS' as const,
+            message: `Ring message ${ringMessageId} has unrecognized delivery provenance and cannot be answered via reply_to_ring`,
+          };
+        }
+      } else {
+        // Legacy row created before `deliveryMode` existed: allow ONLY when `original.requestedTo`
+        // explicitly addressed this principal directly; refuse null/missing/ambiguous provenance.
+        const legacyDirectTo = typeof requestedTo === 'string' ? requestedTo.trim() : '';
+        const legacyToCanonical = legacyDirectTo ? this.resolveMailboxAddress(legacyDirectTo, tenantId) : '';
+        if (
+          !legacyDirectTo
+          || (!laneAliases.has(legacyDirectTo) && legacyToCanonical !== canonicalLane)
+        ) {
+          return {
+            ok: false as const,
+            code: 'RING_PROVENANCE_AMBIGUOUS' as const,
+            message: `Ring message ${ringMessageId} lacks direct-recipient provenance and cannot be answered via reply_to_ring`,
+          };
+        }
       }
 
       const existingReply = this.db.prepare(
@@ -3164,9 +3209,12 @@ export class MemoryManager {
       const replyContent = body.includes(ringMessageId) ? body : `[Re: ${ringMessageId}] ${body}`;
       const summary = MemoryManager.generateSummary(replyContent);
       const storedMetadata = {
+        deliveryMode: 'direct',
         original: {
           requestedFrom: laneAgentId,
           requestedTo: originalSender,
+          selectionMode: 'direct',
+          broadcast: false,
           replyToRingMessageId: ringMessageId,
         },
         attribution,

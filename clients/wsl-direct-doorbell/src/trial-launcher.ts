@@ -52,12 +52,16 @@ import type { TrialBundlePaths } from './types.js';
 /** Positive finite default channel endpoint readiness bound used by constructor & CLI (V5-3). */
 export const DEFAULT_CHANNEL_ENDPOINT_WAIT_MS = 5_000;
 
-/** Secret/credential env vars explicitly stripped from the spawned Claude process environment (HYT-47 Item 2). */
+/** Secret/credential env vars explicitly stripped from the spawned Claude process environment (HYT-47 Item 2 + Fix Round 1 Finding 2). */
 export const STRIPPED_SESSION_SECRET_ENV_VARS = [
   'API_KEY',
+  'NEURAL_API_KEY',
+  'ADMIN_API_KEY',
   'HYTHE_API_KEY',
   'ENGRAM_API_KEY',
   'HYTHE_API_KEY_FILE',
+  'NEURAL_API_KEY_FILE',
+  'ENGRAM_API_KEY_FILE',
   'HYTHE_AGENT_KEY',
   'HYTHE_AGENT_TOKEN',
   'HYTHE_AGENT_KEY_FILE',

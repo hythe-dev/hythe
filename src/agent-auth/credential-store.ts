@@ -113,23 +113,40 @@ function mapCredential(row: any): AgentCredential {
   };
 }
 
-function mapPolicy(row: any): AgentPrincipalPolicy {
-  let allowedTools: string[] | null = null;
-  if (typeof row.allowed_tools_json === 'string') {
-    try {
-      const parsed = JSON.parse(row.allowed_tools_json);
-      if (Array.isArray(parsed) && parsed.every((tool) => typeof tool === 'string')) {
-        allowedTools = parsed;
-      }
-    } catch {
-      allowedTools = [];
+/**
+ * Strictly parse stored `agent_principal_policies.allowed_tools_json`.
+ *
+ * Security invariant (HYT-47 Fix Round 1 Finding 6):
+ * - SQL `NULL` (`null` / `undefined`) is the ONLY representation of unrestricted access (`null`).
+ * - ANY invalid non-null representation (non-string, malformed JSON, non-array, empty array,
+ *   oversized array, or any element that is not a valid tool-name string) fails closed to `[]`
+ *   (deny-all), NEVER `null`.
+ */
+export function parseStoredAllowedTools(raw: unknown): string[] | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== 'string') return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length < 1 || parsed.length > 64) {
+      return [];
     }
+    for (const tool of parsed) {
+      if (typeof tool !== 'string' || !TOOL_NAME_PATTERN.test(tool)) {
+        return [];
+      }
+    }
+    return Array.from(new Set(parsed)).sort();
+  } catch {
+    return [];
   }
+}
+
+function mapPolicy(row: any): AgentPrincipalPolicy {
   return {
     tenantId: row.tenant_id,
     agentId: row.agent_id,
     allowAgentOnlyAuth: row.allow_agent_only_auth === 1,
-    allowedTools,
+    allowedTools: parseStoredAllowedTools(row.allowed_tools_json),
     allowMessageHubWs: row.allow_message_hub_ws !== 0,
     updatedAt: row.updated_at,
     updatedBy: row.updated_by,

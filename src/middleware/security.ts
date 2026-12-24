@@ -471,26 +471,52 @@ function getClientId(req: Request): string {
 }
 
 /**
+ * Returns true if the request explicitly supplied any recognized base credential
+ * transport (`X-API-Key` header, `Authorization` header, or `api_key` query param),
+ * EVEN when the supplied value is empty or whitespace-only.
+ *
+ * Security invariant (HYT-47 Fix Round 1 Finding 3):
+ * Presence of any base credential header/query MUST prevent fallback to narrow
+ * agent-only authentication so malformed/empty base credentials always fail closed.
+ */
+function hasSuppliedBaseCredential(req: Request): boolean {
+  if (Object.prototype.hasOwnProperty.call(req.headers, DEFAULT_CONFIG.apiKeyHeader)) {
+    return true;
+  }
+  if (Object.prototype.hasOwnProperty.call(req.headers, 'authorization')) {
+    return true;
+  }
+  const apiKeyQueryLower = DEFAULT_CONFIG.apiKeyQueryParam.toLowerCase();
+  if (Object.keys(req.query).some((key) => key.toLowerCase() === apiKeyQueryLower)) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * Extracts API key from request.
  * CONSTRAINT #1: Does NOT extract from Authorization:Bearer if the token is JWT-shaped.
  * JWT tokens are handled separately by the JWT auth path.
  */
 function extractApiKey(req: Request): string | null {
   // Check dedicated API key header first (case-insensitive)
-  const headerKey = req.headers[DEFAULT_CONFIG.apiKeyHeader] as string
-    || req.headers['X-API-Key'] as string;
-
-  if (headerKey) return headerKey;
+  const rawHeaderKey = req.headers[DEFAULT_CONFIG.apiKeyHeader] ?? req.headers['X-API-Key'];
+  if (typeof rawHeaderKey === 'string' && rawHeaderKey.trim().length > 0) {
+    return rawHeaderKey;
+  }
 
   // Check Authorization:Bearer — but ONLY if it's NOT a JWT (CONSTRAINT #1)
-  const bearerToken = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
-  if (bearerToken && !isJwtShaped(bearerToken)) {
+  const rawAuth = req.headers['authorization'];
+  const bearerToken = typeof rawAuth === 'string' ? rawAuth.replace(/^Bearer\s+/i, '') : undefined;
+  if (bearerToken && bearerToken.trim().length > 0 && !isJwtShaped(bearerToken)) {
     return bearerToken;
   }
 
   // Check query parameter
-  const queryKey = req.query[DEFAULT_CONFIG.apiKeyQueryParam] as string;
-  if (queryKey) return queryKey;
+  const rawQueryKey = req.query[DEFAULT_CONFIG.apiKeyQueryParam];
+  if (typeof rawQueryKey === 'string' && rawQueryKey.trim().length > 0) {
+    return rawQueryKey;
+  }
 
   return null;
 }
@@ -585,16 +611,19 @@ async function runAuthMiddleware(
   }
 
   // === PATH 3: API Key Authentication ===
+  const suppliedBaseCredential = hasSuppliedBaseCredential(req);
   const providedKey = extractApiKey(req);
 
   // === PATH 3B: Narrow per-agent-only authentication (HYT-47 Option B, OFF BY DEFAULT) ===
   // Strictly requires:
   // 1. Server-level opt-in `HYTHE_ENABLE_AGENT_ONLY_AUTH=1`
-  // 2. NO base credential presented (neither API key nor Authorization header — an invalid JWT/API key NEVER falls back!)
+  // 2. NO base credential presented (absent `X-API-Key`, absent `Authorization`, absent `api_key` query —
+  //    even an empty or whitespace-only supplied base credential NEVER falls back!)
   // 3. Valid `X-Hythe-Agent-Key` header (never URL query)
   // 4. Explicit server-controlled per-principal DB policy `allow_agent_only_auth = 1`
-  // 5. Narrow allowed HTTP route (`/mcp`, `/agent/whoami`, `/api/tools`, `/api/tools/:toolName`)
-  if (!providedKey && !req.headers['authorization'] && isAgentOnlyAuthEnabled() && opts?.agentCredentialStore) {
+  // 5. In multi-tenant mode, the principal's tenant MUST still exist and resolve in TenantManager
+  // 6. Narrow allowed HTTP route (`/mcp`, `/agent/whoami`, `/api/tools`, `/api/tools/:toolName`)
+  if (!suppliedBaseCredential && !providedKey && isAgentOnlyAuthEnabled() && opts?.agentCredentialStore) {
     if (Object.keys(req.query).some((key) => AGENT_ONLY_QUERY_KEY_NAMES.has(key.toLowerCase()))) {
       res.status(400).json({
         error: 'Bad Request',
@@ -696,16 +725,28 @@ async function runAuthMiddleware(
         return;
       }
 
-      opts.agentCredentialStore.markCredentialUsed(validation.credential.credentialId);
-
-      if (MULTI_TENANT_ENABLED) {
+      const multiTenantActive = MULTI_TENANT_ENABLED || process.env.MULTI_TENANT_ENABLED === 'true';
+      if (multiTenantActive) {
+        let tenantInfo: TenantInfo | null = null;
         try {
-          const tenantInfo = getTenantManager().getTenant(validation.principal.tenantId);
-          if (tenantInfo) tenantReq.tenant = tenantInfo;
+          tenantInfo = getTenantManager().getTenant(validation.principal.tenantId);
         } catch {
-          // ignore
+          tenantInfo = null;
         }
+        if (!tenantInfo) {
+          recordAuthFailure('invalid_key');
+          recordAgentAuthDenial(mode, 'tenant_not_found');
+          res.status(401).json({
+            error: 'Unauthorized',
+            message: 'Tenant is missing or no longer active',
+            code: 'TENANT_NOT_FOUND',
+          });
+          return;
+        }
+        tenantReq.tenant = tenantInfo;
       }
+
+      opts.agentCredentialStore.markCredentialUsed(validation.credential.credentialId);
 
       tenantReq.requestContext = {
         tenantId: validation.principal.tenantId,

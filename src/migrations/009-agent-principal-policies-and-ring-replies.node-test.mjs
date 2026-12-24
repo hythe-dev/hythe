@@ -89,6 +89,15 @@ test('009 enforces policy CHECK/FK constraints and ring_replies one-reply-per-ri
       /CHECK constraint failed/,
     );
 
+    assert.throws(
+      () => db.prepare(
+        `INSERT INTO agent_principal_policies
+         (tenant_id, agent_id, allow_agent_only_auth, allowed_tools_json, allow_message_hub_ws, updated_at, updated_by)
+         VALUES ('default', 'doorbell-trial-claude', 0, '[]', 1, '2026-12-24T00:00:00.000Z', 'operator')`,
+      ).run(),
+      /CHECK constraint failed/,
+    );
+
     const insertReply = db.prepare(
       `INSERT INTO ring_replies
        (tenant_id, lane_agent_id, ring_message_id, original_sender, reply_message_id, replied_at)

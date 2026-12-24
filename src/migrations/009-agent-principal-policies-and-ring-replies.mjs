@@ -21,7 +21,11 @@ export const DDL = [
      allowed_tools_json TEXT
        CHECK (
          allowed_tools_json IS NULL
-         OR (json_valid(allowed_tools_json) AND json_type(allowed_tools_json) = 'array')
+         OR (
+           json_valid(allowed_tools_json)
+           AND json_type(allowed_tools_json) = 'array'
+           AND json_array_length(allowed_tools_json) BETWEEN 1 AND 64
+         )
        ),
      allow_message_hub_ws INTEGER NOT NULL DEFAULT 1
        CHECK (allow_message_hub_ws IN (0, 1)),
