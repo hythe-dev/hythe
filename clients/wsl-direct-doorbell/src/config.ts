@@ -26,64 +26,90 @@ export const ASK_TOMAS_FIRST_LIMITS =
   'Limits: ask Tomas first before installs/restarts/merges/deletes, Pavilion/n8n changes, external sends/posts, sudo, or printing secrets.';
 
 export const READ_AND_REPLY_ONLY_LIMITS =
-  'Limits: read-and-reply only; ask Tomas first before any external action or state change.';
+  'Limits: read-and-reply only (enforced: no shell, no file writes); cite messageId in your Hythe reply.';
 
+/**
+ * Default lane table (Exchange 2 safety baseline):
+ * - ALL current WS01 lanes are DISABLED by default (`enabled: false`) because
+ *   claude-hythe, claude-portal, claude-ascend, codex-hythe, codex-portal, and agy-hythe
+ *   all run with permission-bypass flags, and codex-ascend still needs native queue verification.
+ * - First trial uses a NEW dedicated enforced read-and-reply-only lane (`doorbell-trial-claude`),
+ *   also disabled by default until Tomas explicitly approves starting it.
+ */
 export const DEFAULT_LANES: LaneConfig[] = [
-  // First set (enabled by default)
+  {
+    agentId: 'doorbell-trial-claude',
+    deliveryMode: 'tmux-fallback',
+    tmuxTarget: 'doorbell-trial:0.0',
+    enabled: false,
+    expectedCommands: ['claude'],
+    permissionBypassing: false,
+    enforcedReadAndReplyOnly: true,
+    limitsText: READ_AND_REPLY_ONLY_LIMITS,
+  },
+  // Existing WS01 lanes — ALL disabled by default (permission-bypassing lanes cannot use tmux fallback)
   {
     agentId: 'claude-hythe',
+    deliveryMode: 'claude-channel-unavailable',
     tmuxTarget: 'claude-hythe:0.0',
-    enabled: true,
+    enabled: false,
     expectedCommands: ['claude'],
-    // True when run with ccy; set false in config if running without permission bypass.
     permissionBypassing: true,
   },
   {
     agentId: 'codex-hythe',
+    deliveryMode: 'codex-queue',
     tmuxTarget: 'codex-hythe:0.0',
-    enabled: true,
+    enabled: false,
     expectedCommands: ['codex'],
     permissionBypassing: true,
+    codexQueue: { threadId: 'REPLACE_WITH_VERIFIED_CODEX_THREAD_UUID' },
   },
   {
     agentId: 'agy-hythe',
+    deliveryMode: 'claude-channel-unavailable',
     tmuxTarget: 'agy-hythe:0.0',
-    enabled: true,
+    enabled: false,
     expectedCommands: ['agy'],
     permissionBypassing: true,
   },
-  // Later set (disabled by default, read-and-reply only)
   {
     agentId: 'claude-portal',
+    deliveryMode: 'claude-channel-unavailable',
     tmuxTarget: 'claude-portal:0.0',
     enabled: false,
     expectedCommands: ['claude'],
-    permissionBypassing: false,
-    limitsText: READ_AND_REPLY_ONLY_LIMITS,
+    permissionBypassing: true,
+    limitsText: `Limits: read-and-reply only; ${ASK_TOMAS_FIRST_LIMITS.replace(/^Limits:\s*/i, '')}`,
   },
   {
     agentId: 'codex-portal',
+    deliveryMode: 'codex-queue',
     tmuxTarget: 'codex-portal:0.0',
     enabled: false,
     expectedCommands: ['codex'],
     permissionBypassing: true,
+    codexQueue: { threadId: 'REPLACE_WITH_VERIFIED_CODEX_THREAD_UUID' },
     limitsText: `Limits: read-and-reply only; ${ASK_TOMAS_FIRST_LIMITS.replace(/^Limits:\s*/i, '')}`,
   },
   {
     agentId: 'claude-ascend',
+    deliveryMode: 'claude-channel-unavailable',
     tmuxTarget: 'ascend-site:0.0',
     enabled: false,
     expectedCommands: ['claude'],
-    permissionBypassing: false,
-    limitsText: READ_AND_REPLY_ONLY_LIMITS,
+    permissionBypassing: true,
+    limitsText: `Limits: read-and-reply only; ${ASK_TOMAS_FIRST_LIMITS.replace(/^Limits:\s*/i, '')}`,
   },
   {
     agentId: 'codex-ascend',
+    deliveryMode: 'codex-queue',
     tmuxTarget: 'ascend-site:1.0',
     enabled: false,
     expectedCommands: ['codex'],
-    permissionBypassing: true,
-    limitsText: `Limits: read-and-reply only; ${ASK_TOMAS_FIRST_LIMITS.replace(/^Limits:\s*/i, '')}`,
+    permissionBypassing: false,
+    codexQueue: { threadId: 'REPLACE_WITH_VERIFIED_CODEX_THREAD_UUID' },
+    limitsText: READ_AND_REPLY_ONLY_LIMITS,
   },
 ];
 
@@ -102,6 +128,7 @@ export function loadConfigFile(configPath: string): DoorbellConfig {
 export function normalizeConfig(raw: Partial<DoorbellConfig>): DoorbellConfig {
   const stateDir = defaultStateDir();
   const cfg: DoorbellConfig = {
+    tenantId: raw.tenantId ?? 'default',
     messageHubWsUrl: raw.messageHubWsUrl ?? 'ws://100.122.194.64:3004',
     hytheHttpUrl: raw.hytheHttpUrl ?? 'http://100.122.194.64:6174',
     apiKeyFile: expandHomePath(raw.apiKeyFile ?? '~/.neural_api_key'),
@@ -118,11 +145,20 @@ export function normalizeConfig(raw: Partial<DoorbellConfig>): DoorbellConfig {
           ...lane,
           agentKeyFile: lane.agentKeyFile ? expandHomePath(lane.agentKeyFile) : undefined,
           expectedCommands: [...lane.expectedCommands],
+          codexQueue: lane.codexQueue ? { ...lane.codexQueue } : undefined,
         }))
-      : DEFAULT_LANES.map((lane) => ({ ...lane, expectedCommands: [...lane.expectedCommands] })),
+      : DEFAULT_LANES.map((lane) => ({
+          ...lane,
+          expectedCommands: [...lane.expectedCommands],
+          codexQueue: lane.codexQueue ? { ...lane.codexQueue } : undefined,
+        })),
     maxRingsPerHourPerLane: raw.maxRingsPerHourPerLane ?? 6,
     rateLimitWindowMs: raw.rateLimitWindowMs ?? 3_600_000,
+    maxMessageAgeMs: raw.maxMessageAgeMs ?? 900_000,
+    maxFutureSkewMs: raw.maxFutureSkewMs ?? 60_000,
     heartbeatIntervalMs: raw.heartbeatIntervalMs ?? 22_000,
+    heartbeatAckTimeoutMs: raw.heartbeatAckTimeoutMs ?? 8_000,
+    sleepJumpThresholdMs: raw.sleepJumpThresholdMs ?? 15_000,
     reconnectBaseMs: raw.reconnectBaseMs ?? 1_000,
     reconnectMaxMs: raw.reconnectMaxMs ?? 30_000,
     pendingPollIntervalMs: raw.pendingPollIntervalMs ?? 1_500,
@@ -130,7 +166,8 @@ export function normalizeConfig(raw: Partial<DoorbellConfig>): DoorbellConfig {
     enterDelayMs: raw.enterDelayMs ?? 120,
     postDeliverDelayMs: raw.postDeliverDelayMs ?? 250,
     httpTimeoutMs: raw.httpTimeoutMs ?? 10_000,
-    catchUpOnInitialConnect: raw.catchUpOnInitialConnect ?? false,
+    replyTimeoutMs: raw.replyTimeoutMs ?? 120_000,
+    replyPollIntervalMs: raw.replyPollIntervalMs ?? 5_000,
   };
 
   validateConfig(cfg);
@@ -138,6 +175,10 @@ export function normalizeConfig(raw: Partial<DoorbellConfig>): DoorbellConfig {
 }
 
 export function validateConfig(cfg: DoorbellConfig): void {
+  if (!cfg.tenantId || !SAFE_ID_RE.test(cfg.tenantId)) {
+    throw new Error(`Invalid tenantId: ${cfg.tenantId}`);
+  }
+
   const wsUrl = new URL(cfg.messageHubWsUrl);
   if (wsUrl.protocol !== 'ws:' && wsUrl.protocol !== 'wss:') {
     throw new Error(`messageHubWsUrl must use ws: or wss: (got ${wsUrl.protocol})`);
@@ -181,6 +222,28 @@ export function validateConfig(cfg: DoorbellConfig): void {
     }
     seenLanes.add(lane.agentId);
 
+    if (
+      lane.deliveryMode !== 'codex-queue' &&
+      lane.deliveryMode !== 'tmux-fallback' &&
+      lane.deliveryMode !== 'claude-channel-unavailable'
+    ) {
+      throw new Error(`Unsupported deliveryMode "${lane.deliveryMode}" for lane ${lane.agentId}`);
+    }
+
+    // Exchange 2 safety invariant: tmux typing fallback MUST NEVER be enabled on a permission-bypassing lane.
+    if (lane.enabled && lane.deliveryMode === 'tmux-fallback' && lane.permissionBypassing) {
+      throw new Error(
+        `Lane ${lane.agentId} cannot enable tmux-fallback while permissionBypassing is true (check-to-Enter race is unsafe on bypassing lanes)`,
+      );
+    }
+
+    if (lane.enabled && lane.deliveryMode === 'codex-queue') {
+      const tid = lane.codexQueue?.threadId?.trim();
+      if (!tid || tid.startsWith('REPLACE_WITH_')) {
+        throw new Error(`Enabled codex-queue lane ${lane.agentId} requires a concrete codexQueue.threadId`);
+      }
+    }
+
     if (!lane.tmuxTarget || /[\r\n\0]/.test(lane.tmuxTarget)) {
       throw new Error(`Invalid tmuxTarget for lane ${lane.agentId}`);
     }
@@ -197,7 +260,13 @@ export function validateConfig(cfg: DoorbellConfig): void {
   if (cfg.maxRingsPerHourPerLane < 1) {
     throw new Error('maxRingsPerHourPerLane must be >= 1');
   }
+  if (cfg.maxMessageAgeMs < 1_000) {
+    throw new Error('maxMessageAgeMs must be >= 1000ms');
+  }
   if (cfg.heartbeatIntervalMs < 50 || cfg.heartbeatIntervalMs > 50_000) {
     throw new Error('heartbeatIntervalMs must be between 50ms and 50000ms (server timeout is 60s)');
+  }
+  if (cfg.heartbeatAckTimeoutMs < 20 || cfg.heartbeatAckTimeoutMs >= cfg.heartbeatIntervalMs * 2) {
+    throw new Error('heartbeatAckTimeoutMs must be >= 20ms and < 2 * heartbeatIntervalMs');
   }
 }

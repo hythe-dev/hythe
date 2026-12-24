@@ -1,0 +1,51 @@
+{
+  "permissions": {
+    "defaultMode": "dontAsk",
+    "allow": [
+      "mcp__hythe__get_ai_messages",
+      "mcp__hythe__get_message_detail",
+      "mcp__hythe__search_entities",
+      "mcp__hythe__get_entity_detail",
+      "mcp__hythe__get_current_observation",
+      "mcp__hythe__send_ai_message"
+    ],
+    "deny": [
+      "Bash",
+      "Bash(*)",
+      "Edit",
+      "Edit(*)",
+      "Write",
+      "Write(*)",
+      "MultiEdit",
+      "MultiEdit(*)",
+      "NotebookEdit",
+      "NotebookEdit(*)",
+      "Read",
+      "Read(*)",
+      "Glob",
+      "Glob(*)",
+      "Grep",
+      "Grep(*)",
+      "WebFetch",
+      "WebFetch(*)",
+      "WebSearch",
+      "WebSearch(*)",
+      "Agent",
+      "Agent(*)",
+      "Task",
+      "Task(*)",
+      "mcp__hythe__create_entities",
+      "mcp__hythe__add_observations",
+      "mcp__hythe__create_relations",
+      "mcp__hythe__delete_entity",
+      "mcp__hythe__remove_observations",
+      "mcp__hythe__update_observation",
+      "mcp__hythe__delete_observations_by_entity",
+      "mcp__hythe__archive_messages",
+      "mcp__hythe__register_agent",
+      "mcp__hythe__unregister_agent",
+      "mcp__hythe__checkpoint",
+      "mcp__hythe__compact_memory"
+    ]
+  }
+}

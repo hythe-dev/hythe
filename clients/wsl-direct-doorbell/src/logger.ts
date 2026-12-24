@@ -5,9 +5,13 @@ export type LogLevel = 'info' | 'warn' | 'error';
 
 /** Explicit allowlist of safe structured metadata keys (NEVER message content/previews/secrets). */
 const ALLOWED_META_KEYS = new Set([
+  'tenantId',
   'laneId',
   'tmuxTarget',
+  'deliveryMode',
   'messageId',
+  'replyMessageId',
+  'dedupeKey',
   'sender',
   'messageType',
   'attributionSource',
@@ -19,7 +23,9 @@ const ALLOWED_META_KEYS = new Set([
   'ghostTextDetected',
   'attempt',
   'delayMs',
+  'jumpMs',
   'pendingCount',
+  'bufferedCount',
   'source',
   'code',
   'status',
@@ -28,6 +34,8 @@ const ALLOWED_META_KEYS = new Set([
   'maxRings',
   'offSwitchFile',
   'dedupeCount',
+  'unclearPromoted',
+  'awaitingReplyCount',
   'enabledLanes',
   'error',
 ]);
@@ -98,7 +106,6 @@ export class StructuredLogger {
 
 function sanitizeValue(value: unknown): unknown {
   if (typeof value === 'string') {
-    // Strip control characters and scrub any accidental token-like patterns.
     return value
       .replace(/[\r\n\t\x00-\x1f\x7f]/g, ' ')
       .replace(/hya1_[a-f0-9]{24}_[A-Za-z0-9_-]{43}/g, '[REDACTED_AGENT_KEY]')

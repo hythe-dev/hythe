@@ -1,4 +1,5 @@
 {
+  "tenantId": "default",
   "messageHubWsUrl": "ws://100.122.194.64:3004",
   "hytheHttpUrl": "http://100.122.194.64:6174",
   "apiKeyFile": "~/.neural_api_key",
@@ -16,7 +17,11 @@
   ],
   "maxRingsPerHourPerLane": 6,
   "rateLimitWindowMs": 3600000,
+  "maxMessageAgeMs": 900000,
+  "maxFutureSkewMs": 60000,
   "heartbeatIntervalMs": 22000,
+  "heartbeatAckTimeoutMs": 8000,
+  "sleepJumpThresholdMs": 15000,
   "reconnectBaseMs": 1000,
   "reconnectMaxMs": 30000,
   "pendingPollIntervalMs": 1500,
@@ -24,60 +29,88 @@
   "enterDelayMs": 120,
   "postDeliverDelayMs": 250,
   "httpTimeoutMs": 10000,
-  "catchUpOnInitialConnect": false,
+  "replyTimeoutMs": 120000,
+  "replyPollIntervalMs": 5000,
   "lanes": [
     {
+      "agentId": "doorbell-trial-claude",
+      "deliveryMode": "tmux-fallback",
+      "tmuxTarget": "doorbell-trial:0.0",
+      "enabled": false,
+      "expectedCommands": ["claude"],
+      "permissionBypassing": false,
+      "enforcedReadAndReplyOnly": true,
+      "agentKeyFile": "~/.config/hythe/credentials/doorbell-trial-claude.key",
+      "limitsText": "Limits: read-and-reply only (enforced: no shell, no file writes); cite messageId in your Hythe reply."
+    },
+    {
       "agentId": "claude-hythe",
+      "deliveryMode": "claude-channel-unavailable",
       "tmuxTarget": "claude-hythe:0.0",
-      "enabled": true,
+      "enabled": false,
       "expectedCommands": ["claude"],
       "permissionBypassing": true
     },
     {
       "agentId": "codex-hythe",
+      "deliveryMode": "codex-queue",
       "tmuxTarget": "codex-hythe:0.0",
-      "enabled": true,
+      "enabled": false,
       "expectedCommands": ["codex"],
-      "permissionBypassing": true
+      "permissionBypassing": true,
+      "codexQueue": {
+        "threadId": "REPLACE_WITH_VERIFIED_CODEX_THREAD_UUID"
+      }
     },
     {
       "agentId": "agy-hythe",
+      "deliveryMode": "claude-channel-unavailable",
       "tmuxTarget": "agy-hythe:0.0",
-      "enabled": true,
+      "enabled": false,
       "expectedCommands": ["agy"],
       "permissionBypassing": true
     },
     {
       "agentId": "claude-portal",
+      "deliveryMode": "claude-channel-unavailable",
       "tmuxTarget": "claude-portal:0.0",
       "enabled": false,
       "expectedCommands": ["claude"],
-      "permissionBypassing": false,
-      "limitsText": "Limits: read-and-reply only; ask Tomas first before any external action or state change."
+      "permissionBypassing": true,
+      "limitsText": "Limits: read-and-reply only; ask Tomas first before installs/restarts/merges/deletes, Pavilion/n8n changes, external sends/posts, sudo, or printing secrets."
     },
     {
       "agentId": "codex-portal",
+      "deliveryMode": "codex-queue",
       "tmuxTarget": "codex-portal:0.0",
       "enabled": false,
       "expectedCommands": ["codex"],
       "permissionBypassing": true,
+      "codexQueue": {
+        "threadId": "REPLACE_WITH_VERIFIED_CODEX_THREAD_UUID"
+      },
       "limitsText": "Limits: read-and-reply only; ask Tomas first before installs/restarts/merges/deletes, Pavilion/n8n changes, external sends/posts, sudo, or printing secrets."
     },
     {
       "agentId": "claude-ascend",
+      "deliveryMode": "claude-channel-unavailable",
       "tmuxTarget": "ascend-site:0.0",
       "enabled": false,
       "expectedCommands": ["claude"],
-      "permissionBypassing": false,
-      "limitsText": "Limits: read-and-reply only; ask Tomas first before any external action or state change."
+      "permissionBypassing": true,
+      "limitsText": "Limits: read-and-reply only; ask Tomas first before installs/restarts/merges/deletes, Pavilion/n8n changes, external sends/posts, sudo, or printing secrets."
     },
     {
       "agentId": "codex-ascend",
+      "deliveryMode": "codex-queue",
       "tmuxTarget": "ascend-site:1.0",
       "enabled": false,
       "expectedCommands": ["codex"],
-      "permissionBypassing": true,
-      "limitsText": "Limits: read-and-reply only; ask Tomas first before installs/restarts/merges/deletes, Pavilion/n8n changes, external sends/posts, sudo, or printing secrets."
+      "permissionBypassing": false,
+      "codexQueue": {
+        "threadId": "REPLACE_WITH_VERIFIED_CODEX_THREAD_UUID"
+      },
+      "limitsText": "Limits: read-and-reply only (enforced: no shell, no file writes); cite messageId in your Hythe reply."
     }
   ]
 }

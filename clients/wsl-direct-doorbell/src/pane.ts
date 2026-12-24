@@ -12,6 +12,27 @@ const SGR_TOKEN_RE = /\x1b\[([0-9;]*)m/g;
 // optionally inside a framed input box (`│ ❯ ...`).
 const PROMPT_LINE_STRIPPED_RE = /^\s*(?:[│┃]\s*)?([❯›>])(?:\s|$)/;
 
+// Interactive approval, permission, trust, or confirmation prompts where sending Enter
+// could approve an unintended command or action.
+const APPROVAL_PROMPT_PATTERNS: RegExp[] = [
+  /\bdo\s+you\s+want\s+to\s+proceed\b/i,
+  /\ballow\s+once\b/i,
+  /\ballow\s+for\s+this\s+session\b/i,
+  /\balways\s+allow\b/i,
+  /\byes,\s*allow\b/i,
+  /\bapprove\s+(?:this|command|tool|edit|write|action)\b/i,
+  /\bpress\s+enter\s+to\s+(?:confirm|approve|allow|proceed|continue)\b/i,
+  /\besc\s+to\s+cancel\b/i,
+  /\bdo\s+you\s+trust\s+(?:this\s+folder|the\s+files)\b/i,
+  /\byes,\s*i\s+trust\s+this\s+folder\b/i,
+  /\brun\s+this\s+command\?/i,
+  /\b(?:allow|approve|deny)\s+(?:bash|shell|edit|write|tool)\b/i,
+  /\[\s*[yY]\s*\/\s*[nN]\s*\]/,
+  /^\s*[❯›>]?\s*1\.\s*Yes\b/i,
+  /^\s*[❯›>]?\s*2\.\s*Yes,\s*(?:allow|and\s+don't\s+ask)/i,
+  /^\s*3\.\s*No\b/i,
+];
+
 // Active busy indicators (spinner glyphs or live interrupt hints near the bottom of the pane).
 const BUSY_PATTERNS: RegExp[] = [
   /\besc\s+to\s+interrupt\b/i,
@@ -53,7 +74,6 @@ function applySgrParams(state: SgrState, rawParams: string): void {
       const mode = parts[i + 1];
       if (mode === 5 && i + 2 < parts.length) {
         const colorIdx = parts[i + 2];
-        // 256-color gray ramp (238..250) or bright-black (8)
         state.fgGray = colorIdx === 8 || (colorIdx >= 238 && colorIdx <= 250);
         i += 2;
       } else if (mode === 2 && i + 4 < parts.length) {
@@ -81,13 +101,11 @@ interface PromptTextAnalysis {
  */
 export function parsePromptLineAnsi(ansiLine: string): PromptTextAnalysis {
   const state: SgrState = { dim: false, fgGray: false };
-  // First strip non-SGR escape sequences (OSC, CSI cursor codes) while preserving SGR (`...m`).
   const onlySgr = ansiLine.replace(
     /\x1b\[[0-9;?]*[ -/]*[@-ln-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g,
     '',
   );
 
-  // Trim right-side box border (e.g. `│` preceded by spaces at end of line)
   const trimmedRight = onlySgr.replace(/\s*[│┃]\s*(?:\x1b\[[0-9;]*m\s*)*$/, '');
 
   let seenPrompt = false;
@@ -130,10 +148,25 @@ export function parsePromptLineAnsi(ansiLine: string): PromptTextAnalysis {
   };
 }
 
+export function hasApprovalPrompt(rawAnsiCapture: string): boolean {
+  const nonEmpty = rawAnsiCapture
+    .replace(/\r/g, '')
+    .split('\n')
+    .map((l) => stripAnsi(l))
+    .filter((l) => l.trim().length > 0);
+  const tail = nonEmpty.slice(-14);
+  for (const line of tail) {
+    for (const pat of APPROVAL_PROMPT_PATTERNS) {
+      if (pat.test(line)) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Pure ANSI pane analyzer: determines whether an interactive CLI agent pane is
- * `idle`, `busy`, or has `half_typed_input`, distinguishing ANSI dim/gray ghost text
- * from real user-typed text.
+ * `idle`, `approval_prompt`, `busy`, or `half_typed_input`, distinguishing ANSI
+ * dim/gray ghost text from real user-typed text.
  */
 export function analyzeCapturedPane(rawAnsiCapture: string): PaneInspection {
   const rawLines = rawAnsiCapture.replace(/\r/g, '').split('\n');
@@ -149,7 +182,11 @@ export function analyzeCapturedPane(rawAnsiCapture: string): PaneInspection {
     return { verdict: 'busy', detail: 'empty_pane_no_prompt' };
   }
 
-  // Inspect bottom window for active busy/spinner/interrupt indicators.
+  // Check approval / permission / trust prompts FIRST (never send Enter into an approval prompt).
+  if (hasApprovalPrompt(rawAnsiCapture)) {
+    return { verdict: 'approval_prompt', detail: 'approval_or_confirmation_prompt_detected' };
+  }
+
   const tailWindow = nonEmpty.slice(-10);
   for (const entry of tailWindow) {
     for (const pat of BUSY_PATTERNS) {
@@ -159,7 +196,6 @@ export function analyzeCapturedPane(rawAnsiCapture: string): PaneInspection {
     }
   }
 
-  // Find the bottommost prompt line within the last 10 non-empty lines.
   let promptIdxInTail = -1;
   for (let i = tailWindow.length - 1; i >= 0; i--) {
     if (PROMPT_LINE_STRIPPED_RE.test(tailWindow[i].stripped)) {
@@ -182,13 +218,10 @@ export function analyzeCapturedPane(rawAnsiCapture: string): PaneInspection {
     };
   }
 
-  // Check continuation lines immediately below the prompt (before a horizontal rule or footer)
-  // in case the user typed a multi-line draft.
   for (let i = promptIdxInTail + 1; i < tailWindow.length; i++) {
     const line = tailWindow[i];
     if (BOX_BORDER_ONLY_RE.test(line.stripped)) break;
     if (STATUS_FOOTER_RE.test(line.stripped)) break;
-    // Parse with SGR to avoid tripping on dim placeholder continuation lines.
     const contAnalysis = parsePromptLineAnsi('❯ ' + line.raw);
     if (contAnalysis.realTypedText.length > 0) {
       return {
@@ -206,13 +239,24 @@ export function analyzeCapturedPane(rawAnsiCapture: string): PaneInspection {
   };
 }
 
+export interface PreEnterCheckResult {
+  safe: boolean;
+  reason: string;
+}
+
 export class TmuxController {
   private readonly socket: string;
   private readonly enterDelayMs: number;
+  private readonly beforeEnterHook?: (lane: LaneConfig) => Promise<void> | void;
 
-  constructor(socket: string, enterDelayMs: number = 120) {
+  constructor(
+    socket: string,
+    enterDelayMs: number = 120,
+    beforeEnterHook?: (lane: LaneConfig) => Promise<void> | void,
+  ) {
     this.socket = socket;
     this.enterDelayMs = enterDelayMs;
+    this.beforeEnterHook = beforeEnterHook;
   }
 
   private async runTmux(args: string[]): Promise<string> {
@@ -224,7 +268,13 @@ export class TmuxController {
     return stdout;
   }
 
-  public async inspectPane(lane: LaneConfig): Promise<PaneInspection> {
+  private async inspectMetaOnly(lane: LaneConfig): Promise<{
+    ok: boolean;
+    verdict?: PaneInspection['verdict'];
+    detail?: string;
+    command?: string;
+    paneDead?: boolean;
+  }> {
     let metaOut: string;
     try {
       metaOut = await this.runTmux([
@@ -237,9 +287,9 @@ export class TmuxController {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (/can't find|no server running|not found/i.test(msg)) {
-        return { verdict: 'pane_missing', detail: 'tmux_target_not_found' };
+        return { ok: false, verdict: 'pane_missing', detail: 'tmux_target_not_found' };
       }
-      return { verdict: 'tmux_error', detail: 'tmux_inspect_failed' };
+      return { ok: false, verdict: 'tmux_error', detail: 'tmux_inspect_failed' };
     }
 
     const line = metaOut.replace(/\r?\n$/, '');
@@ -249,49 +299,103 @@ export class TmuxController {
     const inMode = inModeRaw.trim() !== '0';
 
     if (paneDead) {
-      return { verdict: 'dead_pane', detail: 'pane_dead_nonzero', command, paneDead: true };
+      return { ok: false, verdict: 'dead_pane', detail: 'pane_dead_nonzero', command, paneDead: true };
     }
-
     if (BARE_SHELL_COMMANDS.has(command.toLowerCase())) {
-      return { verdict: 'bare_shell', detail: 'pane_running_bare_shell', command, paneDead: false };
+      return { ok: false, verdict: 'bare_shell', detail: 'pane_running_bare_shell', command, paneDead: false };
     }
-
     const expectedSet = new Set(lane.expectedCommands.map((c) => c.toLowerCase()));
     if (!expectedSet.has(command.toLowerCase())) {
       return {
+        ok: false,
         verdict: 'unexpected_command',
         detail: 'pane_command_not_expected',
         command,
         paneDead: false,
       };
     }
-
     if (inMode) {
-      return { verdict: 'copy_mode', detail: 'pane_in_copy_mode', command, paneDead: false };
+      return { ok: false, verdict: 'copy_mode', detail: 'pane_in_copy_mode', command, paneDead: false };
+    }
+    return { ok: true, command, paneDead: false };
+  }
+
+  public async inspectPane(lane: LaneConfig): Promise<PaneInspection> {
+    const meta = await this.inspectMetaOnly(lane);
+    if (!meta.ok) {
+      return {
+        verdict: meta.verdict ?? 'tmux_error',
+        detail: meta.detail ?? 'tmux_inspect_failed',
+        command: meta.command,
+        paneDead: meta.paneDead,
+      };
     }
 
     let captured: string;
     try {
       captured = await this.runTmux(['capture-pane', '-e', '-p', '-t', lane.tmuxTarget]);
     } catch {
-      return { verdict: 'tmux_error', detail: 'tmux_capture_failed', command, paneDead: false };
+      return { verdict: 'tmux_error', detail: 'tmux_capture_failed', command: meta.command, paneDead: false };
     }
 
     const analysis = analyzeCapturedPane(captured);
     return {
       ...analysis,
-      command,
+      command: meta.command,
       paneDead: false,
     };
   }
 
-  public async sendSingleLine(target: string, line: string): Promise<void> {
+  /**
+   * Checks pane safety immediately before pressing Enter (after literal text has been typed).
+   * Note: while this shrinks the check-to-Enter window, an irreducible OS-scheduling race
+   * remains in tmux typing; therefore tmux fallback is prohibited on permission-bypassing lanes.
+   */
+  public async verifyBeforeEnter(lane: LaneConfig): Promise<PreEnterCheckResult> {
+    const meta = await this.inspectMetaOnly(lane);
+    if (!meta.ok) {
+      return { safe: false, reason: `pre_enter_${meta.verdict ?? 'unsafe'}` };
+    }
+    let captured: string;
+    try {
+      captured = await this.runTmux(['capture-pane', '-e', '-p', '-t', lane.tmuxTarget]);
+    } catch {
+      return { safe: false, reason: 'pre_enter_capture_failed' };
+    }
+    if (hasApprovalPrompt(captured)) {
+      return { safe: false, reason: 'pre_enter_approval_prompt' };
+    }
+    return { safe: true, reason: 'ok' };
+  }
+
+  /**
+   * Types a single control-free line via `send-keys -l`, waits `enterDelayMs`, re-verifies
+   * pane command/dead/copy-mode/approval-prompt state immediately before `Enter`, and ONLY
+   * sends `Enter` if the re-verification passes.
+   */
+  public async sendSingleLineWithReverify(
+    lane: LaneConfig,
+    line: string,
+  ): Promise<{ delivered: boolean; interruptedReason?: string }> {
     if (!line || /[\r\n\x00-\x1f\x7f]/.test(line)) {
       throw new Error('Refusing to send multi-line or control-character text to tmux');
     }
-    await this.runTmux(['send-keys', '-t', target, '-l', '--', line]);
+
+    await this.runTmux(['send-keys', '-t', lane.tmuxTarget, '-l', '--', line]);
     await sleep(this.enterDelayMs);
-    await this.runTmux(['send-keys', '-t', target, 'Enter']);
+
+    if (this.beforeEnterHook) {
+      await this.beforeEnterHook(lane);
+    }
+
+    const preEnter = await this.verifyBeforeEnter(lane);
+    if (!preEnter.safe) {
+      // Do NOT send Enter — delivery state is now unclear because partial/full text was typed.
+      return { delivered: false, interruptedReason: preEnter.reason };
+    }
+
+    await this.runTmux(['send-keys', '-t', lane.tmuxTarget, 'Enter']);
+    return { delivered: true };
   }
 }
 

@@ -1,0 +1,31 @@
+{
+  "mcpServers": {
+    "hythe": {
+      "command": "/usr/bin/env",
+      "args": [
+        "-u",
+        "API_KEY",
+        "-u",
+        "HYTHE_API_KEY",
+        "-u",
+        "ENGRAM_API_KEY",
+        "-u",
+        "ENGRAM_AGENT_ID",
+        "-u",
+        "FROM",
+        "-u",
+        "HYTHE_AGENT_KEY",
+        "-u",
+        "HYTHE_AGENT_TOKEN",
+        "-u",
+        "HYTHE_AGENT_KEY_FILE",
+        "HYTHE_API_KEY_FILE=/home/tomcat65/.neural_api_key",
+        "HYTHE_AGENT_ID=doorbell-trial-claude",
+        "HYTHE_EXPECTED_AGENT_ID=doorbell-trial-claude",
+        "HYTHE_AGENT_AUTH_MODE=observe",
+        "HYTHE_AGENT_KEY_FILE=/home/tomcat65/.config/hythe/credentials/doorbell-trial-claude.key",
+        "/home/tomcat65/.claude/bin/start-hythe-mcp.sh"
+      ]
+    }
+  }
+}

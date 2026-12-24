@@ -1,40 +1,53 @@
 import WebSocket from 'ws';
 import type { StructuredLogger } from './logger.js';
 
+export interface IncomingHubEvent {
+  messageId: string;
+  tenantId: string | null;
+}
+
 export interface LaneHubClientOptions {
   wsUrl: string;
   laneId: string;
   apiKey: string;
   agentKey?: string;
   heartbeatIntervalMs: number;
+  heartbeatAckTimeoutMs: number;
+  sleepJumpThresholdMs: number;
   reconnectBaseMs: number;
   reconnectMaxMs: number;
   logger: StructuredLogger;
-  onMessageNew: (messageId: string) => void;
+  nowFn?: () => number;
+  onMessageNew: (event: IncomingHubEvent) => void;
   onRegistered: (info: { isReconnect: boolean }) => void;
 }
 
 /**
- * Outbound-only WebSocket client for one Hythe lane.
+ * Outbound-only WebSocket client for one Hythe lane (Exchange 2).
  * - Authenticates via HTTP upgrade headers ONLY (never query params).
  * - Registers with `{"type":"register","agentId":"<lane>"}` and expects `registration.success`.
- * - Sends application-level `{"type":"heartbeat"}` every 20-25s (plus handles WS pings).
- * - Reconnects with exponential backoff + jitter.
- * - Extracts ONLY `messageId` from `message.new` — NEVER logs, stores, or passes on `content.preview`.
+ * - Requires `heartbeat.ack` from the Hub within `heartbeatAckTimeoutMs` after every
+ *   `{"type":"heartbeat"}` (catches the Hub forgetting a client without closing the socket).
+ * - Detects computer sleep / wall-clock jumps (`sleepJumpThresholdMs`) and forces clean reconnect.
+ * - Extracts ONLY `messageId` and `tenantId` from `message.new` — NEVER logs, stores, or passes on `content.preview`.
  */
 export class LaneHubClient {
   private readonly opts: LaneHubClientOptions;
+  private readonly nowFn: () => number;
   private ws: WebSocket | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
+  private heartbeatAckTimer: NodeJS.Timeout | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private stopped = false;
   private reconnectAttempt = 0;
   private registeredOnce = false;
   private registeredCurrent = false;
-  private lastServerActivityAt = 0;
+  private awaitingHeartbeatAck = false;
+  private lastTickWallMs = 0;
 
   constructor(opts: LaneHubClientOptions) {
     this.opts = opts;
+    this.nowFn = opts.nowFn ?? (() => Date.now());
   }
 
   public start(): void {
@@ -80,6 +93,28 @@ export class LaneHubClient {
     return this.registeredCurrent && this.ws?.readyState === WebSocket.OPEN;
   }
 
+  /**
+   * Exposed for testing computer sleep / clock-jump recovery cleanly without altering system time.
+   */
+  public checkClockJump(): boolean {
+    if (!this.registeredCurrent || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    const nowWall = this.nowFn();
+    const expectedMaxWall = this.lastTickWallMs + this.opts.heartbeatIntervalMs + this.opts.sleepJumpThresholdMs;
+    if (this.lastTickWallMs > 0 && nowWall > expectedMaxWall) {
+      const jumpMs = nowWall - this.lastTickWallMs;
+      this.opts.logger.warn('ws_sleep_or_clock_jump_detected', {
+        laneId: this.opts.laneId,
+        jumpMs,
+      });
+      this.lastTickWallMs = nowWall;
+      this.forceReconnectNow();
+      return true;
+    }
+    return false;
+  }
+
   private connect(): void {
     if (this.stopped) return;
     this.clearTimers();
@@ -95,6 +130,7 @@ export class LaneHubClient {
     const ws = new WebSocket(this.opts.wsUrl, { headers });
     this.ws = ws;
     this.registeredCurrent = false;
+    this.awaitingHeartbeatAck = false;
 
     ws.on('open', () => {
       if (this.ws !== ws || this.stopped) return;
@@ -104,17 +140,11 @@ export class LaneHubClient {
 
     ws.on('ping', (data) => {
       if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
-      this.lastServerActivityAt = Date.now();
       try {
         ws.pong(data);
       } catch {
         // ignore
       }
-    });
-
-    ws.on('pong', () => {
-      if (this.ws !== ws) return;
-      this.lastServerActivityAt = Date.now();
     });
 
     ws.on('message', (raw) => {
@@ -126,7 +156,8 @@ export class LaneHubClient {
       if (this.ws !== ws) return;
       this.ws = null;
       this.registeredCurrent = false;
-      this.clearHeartbeat();
+      this.awaitingHeartbeatAck = false;
+      this.clearHeartbeatTimers();
       this.opts.logger.warn('ws_closed', { laneId: this.opts.laneId, code });
       this.scheduleReconnect();
     });
@@ -151,13 +182,13 @@ export class LaneHubClient {
     if (!parsed || typeof parsed !== 'object') return;
     const frame = parsed as Record<string, unknown>;
     const type = frame.type;
-    this.lastServerActivityAt = Date.now();
 
     if (type === 'registration.success') {
       const isReconnect = this.registeredOnce;
       this.registeredOnce = true;
       this.registeredCurrent = true;
       this.reconnectAttempt = 0;
+      this.lastTickWallMs = this.nowFn();
       this.startHeartbeat();
       this.opts.logger.info('ws_registered', {
         laneId: this.opts.laneId,
@@ -167,14 +198,27 @@ export class LaneHubClient {
       return;
     }
 
+    if (type === 'heartbeat.ack') {
+      this.awaitingHeartbeatAck = false;
+      if (this.heartbeatAckTimer) {
+        clearTimeout(this.heartbeatAckTimer);
+        this.heartbeatAckTimer = null;
+      }
+      this.lastTickWallMs = this.nowFn();
+      return;
+    }
+
     if (type === 'message.new') {
-      // NEVER read, store, or log frame.content / content.preview. Extract messageId ONLY.
+      // NEVER read, store, or log frame.content / content.preview. Extract messageId & tenantId ONLY.
       const messageId = typeof frame.messageId === 'string' ? frame.messageId.trim() : '';
+      const tenantId = typeof frame.tenantId === 'string' && frame.tenantId.trim()
+        ? frame.tenantId.trim()
+        : null;
       if (!messageId) {
         this.opts.logger.warn('ws_message_new_missing_id', { laneId: this.opts.laneId });
         return;
       }
-      this.opts.onMessageNew(messageId);
+      this.opts.onMessageNew({ messageId, tenantId });
       return;
     }
 
@@ -184,32 +228,57 @@ export class LaneHubClient {
         code: typeof frame.code === 'string' ? frame.code : undefined,
       });
     }
-    // connection.welcome, heartbeat.ack, agent.online/offline, message.read require no action.
   }
 
   private startHeartbeat(): void {
-    this.clearHeartbeat();
-    this.lastServerActivityAt = Date.now();
-    const staleThresholdMs = Math.max(this.opts.heartbeatIntervalMs * 2.5, 55_000);
+    this.clearHeartbeatTimers();
+    this.lastTickWallMs = this.nowFn();
     this.heartbeatTimer = setInterval(() => {
-      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        if (Date.now() - this.lastServerActivityAt > staleThresholdMs) {
-          this.opts.logger.warn('ws_heartbeat_timeout', { laneId: this.opts.laneId });
-          try {
-            this.ws.terminate();
-          } catch {
-            // ignore
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+
+      // Detect computer sleep / wall-clock jump before trusting this connection.
+      if (this.checkClockJump()) return;
+      this.lastTickWallMs = this.nowFn();
+
+      if (this.awaitingHeartbeatAck) {
+        this.opts.logger.warn('ws_heartbeat_ack_missing', { laneId: this.opts.laneId });
+        this.forceReconnectNow();
+        return;
+      }
+
+      try {
+        this.awaitingHeartbeatAck = true;
+        this.ws.send(JSON.stringify({ type: 'heartbeat' }));
+        this.heartbeatAckTimer = setTimeout(() => {
+          this.heartbeatAckTimer = null;
+          if (this.awaitingHeartbeatAck && !this.stopped) {
+            this.opts.logger.warn('ws_heartbeat_ack_timeout', {
+              laneId: this.opts.laneId,
+              delayMs: this.opts.heartbeatAckTimeoutMs,
+            });
+            this.forceReconnectNow();
           }
-          return;
-        }
-        try {
-          this.ws.send(JSON.stringify({ type: 'heartbeat' }));
-        } catch {
-          // close event will trigger reconnect
-        }
+        }, this.opts.heartbeatAckTimeoutMs);
+        this.heartbeatAckTimer.unref?.();
+      } catch {
+        this.forceReconnectNow();
       }
     }, this.opts.heartbeatIntervalMs);
     this.heartbeatTimer.unref?.();
+  }
+
+  private forceReconnectNow(): void {
+    this.clearHeartbeatTimers();
+    this.awaitingHeartbeatAck = false;
+    this.registeredCurrent = false;
+    const current = this.ws;
+    if (current) {
+      try {
+        current.terminate();
+      } catch {
+        // ignore
+      }
+    }
   }
 
   private scheduleReconnect(): void {
@@ -230,15 +299,19 @@ export class LaneHubClient {
     this.reconnectTimer.unref?.();
   }
 
-  private clearHeartbeat(): void {
+  private clearHeartbeatTimers(): void {
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
+    if (this.heartbeatAckTimer) {
+      clearTimeout(this.heartbeatAckTimer);
+      this.heartbeatAckTimer = null;
+    }
   }
 
   private clearTimers(): void {
-    this.clearHeartbeat();
+    this.clearHeartbeatTimers();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
