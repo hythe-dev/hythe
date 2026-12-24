@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { FileInodeIdentity } from './launch-binding.js';
 
-const FLOCK_BIN = fs.existsSync('/usr/bin/flock') ? '/usr/bin/flock' : 'flock';
+const DEFAULT_FLOCK_BIN = fs.existsSync('/usr/bin/flock') ? '/usr/bin/flock' : 'flock';
 
 export interface KernelFlockHandle {
   readonly fd: number;
@@ -17,7 +17,14 @@ export interface AcquireKernelFlockOptions {
   nonBlocking?: boolean;
   /** Blocking wait timeout in ms when `nonBlocking` is false (default: 5000). */
   timeoutMs?: number;
+  /** Optional override for the `flock` executable path (for isolated missing/failing-helper tests — V7-4). */
+  flockBin?: string;
 }
+
+export type OpenFileScanResult =
+  | { status: 'held'; holderPid: number }
+  | { status: 'not_held' }
+  | { status: 'indeterminate'; reason: string };
 
 /**
  * Acquires a Linux kernel-released exclusive advisory lock (`flock(2)`) bound directly
@@ -43,6 +50,7 @@ export function acquireKernelFlock(
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   fs.chmodSync(dir, 0o700);
 
+  const flockBin = opts.flockBin ?? DEFAULT_FLOCK_BIN;
   const myUid = typeof process.getuid === 'function' ? process.getuid() : -1;
   const nonBlocking = opts.nonBlocking === true;
   const timeoutMs = Math.max(50, opts.timeoutMs ?? 5_000);
@@ -67,11 +75,13 @@ export function acquireKernelFlock(
       const args = nonBlocking
         ? ['-n', '-x', '3']
         : ['-w', Math.max(0.05, timeoutMs / 1000).toFixed(3), '-x', '3'];
-      const res = spawnSync(FLOCK_BIN, args, {
+      const spawnTimeoutMs = nonBlocking ? 5_000 : Math.ceil(timeoutMs) + 2_000;
+      const res = spawnSync(flockBin, args, {
         stdio: ['ignore', 'ignore', 'pipe', fd],
+        timeout: spawnTimeoutMs,
       });
       if (res.error) {
-        throw new Error(`Failed to invoke ${FLOCK_BIN} for ${resolved}: ${res.error.message}`);
+        throw new Error(`Failed to invoke ${flockBin} for ${resolved}: ${res.error.message}`);
       }
       if (res.status === 1) {
         fs.closeSync(fd);
@@ -81,7 +91,7 @@ export function acquireKernelFlock(
       if (res.status !== 0) {
         const stderr = res.stderr ? res.stderr.toString('utf8').trim() : '';
         throw new Error(
-          `${FLOCK_BIN} exited with status ${String(res.status)} for ${resolved}${stderr ? `: ${stderr}` : ''}`,
+          `${flockBin} exited with status ${String(res.status)} for ${resolved}${stderr ? `: ${stderr}` : ''}`,
         );
       }
 
@@ -139,11 +149,12 @@ export function acquireKernelFlock(
 export function withKernelFlockSync<T>(
   guardPath: string,
   fn: () => T,
-  opts: { timeoutMs?: number } = {},
+  opts: { timeoutMs?: number; flockBin?: string } = {},
 ): T {
   const handle = acquireKernelFlock(guardPath, {
     nonBlocking: false,
     timeoutMs: opts.timeoutMs ?? 5_000,
+    flockBin: opts.flockBin,
   });
   if (!handle) {
     throw new Error(`Timed out acquiring kernel flock guard: ${guardPath}`);
@@ -155,60 +166,115 @@ export function withKernelFlockSync<T>(
   }
 }
 
+function isProcessGoneError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return code === 'ENOENT' || code === 'ESRCH';
+}
+
 /**
- * Inspects Linux `/proc/<pid>/fd/*` for same-UID non-zombie processes (excluding `process.pid`)
- * to determine if ANY live OS process currently holds an open file descriptor to `(dev, ino)`.
+ * Tri-state Linux `/proc/<pid>/fd/*` scan for same-UID non-zombie processes (excluding `process.pid`)
+ * to determine whether any live OS process holds an open descriptor to `(dev, ino)` (V6-3 + V7-1).
  *
- * Used strictly as defense-in-depth when encountering an external/legacy incomplete (0-byte or
- * partial) lock file created without `flock(2)` (V6-3):
- * - If ANY live same-UID process holds `(dev, ino)` open -> returns that PID (NEVER steal!).
- * - If NO live process holds `(dev, ino)` open -> returns `null` (file is proven abandoned,
- *   e.g. its creator was `SIGKILL`ed before writing payload).
+ * Strictly separates three outcomes (NEVER treats visibility/scan errors as abandonment):
+ * - `{ status: 'held', holderPid }`: a live same-UID process holds `(dev, ino)` open.
+ * - `{ status: 'not_held' }`: `/proc` enumeration and ALL live same-UID process fd checks
+ *   completed cleanly without visibility errors and found zero open holders.
+ * - `{ status: 'indeterminate', reason }`: `/proc` enumeration failed OR a live same-UID
+ *   process had unreadable stat/status/fd metadata (e.g. `EACCES` from `PR_SET_DUMPABLE=0`).
+ *   Callers MUST refuse automatic takeover when `'indeterminate'`.
  */
-export function findOpenFileHolderPid(dev: number, ino: number): number | null {
+export function scanOpenFileHolders(
+  dev: number,
+  ino: number,
+  opts: { procRoot?: string } = {},
+): OpenFileScanResult {
+  const procRoot = opts.procRoot ?? '/proc';
   const myUid = typeof process.getuid === 'function' ? process.getuid() : -1;
+
   let entries: string[];
   try {
-    entries = fs.readdirSync('/proc');
-  } catch {
-    return null;
+    entries = fs.readdirSync(procRoot);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code ?? 'error';
+    return { status: 'indeterminate', reason: `proc_readdir_failed:${code}` };
   }
+
+  let indeterminateReason: string | null = null;
 
   for (const entry of entries) {
     if (!/^\d+$/.test(entry)) continue;
     const pid = Number(entry);
     if (pid === process.pid || pid <= 0) continue;
 
-    // Skip zombies/dead and processes owned by other UIDs.
+    let statRaw: string;
     try {
-      const statRaw = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
-      const closeIdx = statRaw.lastIndexOf(')');
-      if (closeIdx === -1) continue;
-      const state = statRaw.slice(closeIdx + 2).trim().split(/\s+/)[0];
-      if (state === 'Z' || state === 'X') continue;
+      statRaw = fs.readFileSync(path.join(procRoot, entry, 'stat'), 'utf8');
+    } catch (err) {
+      if (isProcessGoneError(err)) continue;
+      const code = (err as NodeJS.ErrnoException | undefined)?.code ?? 'error';
+      indeterminateReason ??= `proc_stat_unreadable:${code}`;
+      continue;
+    }
 
-      if (myUid !== -1) {
-        const statusRaw = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
-        const uidLine = statusRaw.split('\n').find((l) => l.startsWith('Uid:'));
-        if (!uidLine) continue;
-        const realUid = Number(uidLine.replace(/^Uid:\s*/, '').trim().split(/\s+/)[0]);
-        if (realUid !== myUid) continue;
+    const closeIdx = statRaw.lastIndexOf(')');
+    if (closeIdx === -1) {
+      indeterminateReason ??= 'proc_stat_unparseable';
+      continue;
+    }
+    const state = statRaw.slice(closeIdx + 2).trim().split(/\s+/)[0];
+    if (state === 'Z' || state === 'X') continue;
+
+    let statusRaw: string;
+    try {
+      statusRaw = fs.readFileSync(path.join(procRoot, entry, 'status'), 'utf8');
+    } catch (err) {
+      if (isProcessGoneError(err)) continue;
+      const code = (err as NodeJS.ErrnoException | undefined)?.code ?? 'error';
+      indeterminateReason ??= `proc_status_unreadable:${code}`;
+      continue;
+    }
+
+    if (myUid !== -1) {
+      const uidLine = statusRaw.split('\n').find((l) => l.startsWith('Uid:'));
+      if (!uidLine) {
+        indeterminateReason ??= 'proc_status_missing_uid';
+        continue;
       }
+      const uidParts = uidLine.replace(/^Uid:\s*/, '').trim().split(/\s+/);
+      const realUid = Number(uidParts[0]);
+      const effUid = Number(uidParts[1] ?? uidParts[0]);
+      if (realUid !== myUid && effUid !== myUid) {
+        continue; // Process belongs to a different UID
+      }
+    }
 
-      const fdNames = fs.readdirSync(`/proc/${pid}/fd`);
-      for (const fdName of fdNames) {
-        try {
-          const st = fs.statSync(`/proc/${pid}/fd/${fdName}`);
-          if (st.dev === dev && st.ino === ino) {
-            return pid;
-          }
-        } catch {
-          // fd closed concurrently
+    // Live same-UID process: unreadable fd directory (e.g. PR_SET_DUMPABLE=0 -> EACCES) MUST fail closed!
+    let fdNames: string[];
+    try {
+      fdNames = fs.readdirSync(path.join(procRoot, entry, 'fd'));
+    } catch (err) {
+      if (isProcessGoneError(err)) continue;
+      const code = (err as NodeJS.ErrnoException | undefined)?.code ?? 'error';
+      indeterminateReason ??= `proc_fd_dir_unreadable:${code}`;
+      continue;
+    }
+
+    for (const fdName of fdNames) {
+      try {
+        const st = fs.statSync(path.join(procRoot, entry, 'fd', fdName));
+        if (st.dev === dev && st.ino === ino) {
+          return { status: 'held', holderPid: pid };
         }
+      } catch (err) {
+        if (isProcessGoneError(err)) continue;
+        const code = (err as NodeJS.ErrnoException | undefined)?.code ?? 'error';
+        indeterminateReason ??= `proc_fd_stat_unreadable:${code}`;
       }
-    } catch {
-      // process exited or inaccessible
     }
   }
-  return null;
+
+  if (indeterminateReason !== null) {
+    return { status: 'indeterminate', reason: indeterminateReason };
+  }
+  return { status: 'not_held' };
 }

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { readProcInfo, type FileInodeIdentity } from './launch-binding.js';
 import {
   acquireKernelFlock,
-  findOpenFileHolderPid,
+  scanOpenFileHolders,
   type KernelFlockHandle,
 } from './os-lock.js';
 import type { DedupeRecord, DedupeStatus } from './types.js';
@@ -25,6 +25,8 @@ export interface ServiceInstanceLockOptions {
   };
   /** Optional test hook invoked after acquiring kernel flock and before publishing metadata (V6-3/V6-4). */
   afterKernelLockHook?: () => void;
+  /** Optional `/proc` root override for isolated scan-error tests (V7-1). */
+  procRoot?: string;
 }
 
 /**
@@ -59,6 +61,7 @@ export class ServiceInstanceLock {
   private readonly flockGuardPath: string;
   private readonly fsOps: ServiceInstanceLockOptions['fsOps'];
   private readonly afterKernelLockHook?: () => void;
+  private readonly procRoot?: string;
   private kernelLock: KernelFlockHandle | null = null;
   private ownedInode: FileInodeIdentity | null = null;
 
@@ -67,6 +70,7 @@ export class ServiceInstanceLock {
     this.flockGuardPath = `${this.lockPath}.flock`;
     this.fsOps = opts.fsOps;
     this.afterKernelLockHook = opts.afterKernelLockHook;
+    this.procRoot = opts.procRoot;
   }
 
   public getLockPath(): string {
@@ -204,16 +208,21 @@ export class ServiceInstanceLock {
           continue;
         }
 
-        // External/legacy incomplete lock (created without flock): NEVER use timestamp/grace as proof of death (V6-3)!
-        // Check Linux /proc/<pid>/fd/* to prove whether ANY live same-UID process holds this inode open.
-        const openHolderPid = findOpenFileHolderPid(st.dev, st.ino);
-        if (openHolderPid !== null) {
+        // External/legacy incomplete lock (created without flock): NEVER use timestamp/grace as proof of death (V6-3),
+        // AND NEVER treat unreadable `/proc` metadata (e.g. PR_SET_DUMPABLE=0 EACCES) as abandonment (V7-1)!
+        const scan = scanOpenFileHolders(st.dev, st.ino, { procRoot: this.procRoot });
+        if (scan.status === 'held') {
           throw new Error(
-            `Another doorbell service instance is already running (PID ${openHolderPid} holds open lock fd: ${this.lockPath})`,
+            `Another doorbell service instance is already running (PID ${scan.holderPid} holds open lock fd: ${this.lockPath})`,
+          );
+        }
+        if (scan.status === 'indeterminate') {
+          throw new Error(
+            `Refusing to reclaim incomplete service lock with indeterminate holder visibility (${scan.reason}): ${this.lockPath}`,
           );
         }
 
-        // Proven abandoned: no process holds kernel flock AND no live process holds this inode open -> safe serialized unlink.
+        // Complete negative scan: no process holds kernel flock AND all live same-UID processes verified not holding inode open.
         fs.unlinkSync(this.lockPath);
       }
 

@@ -39,9 +39,11 @@ export interface ReplyCheckResult {
   reason?: string;
 }
 
+const VALID_ATTRIBUTION_SOURCES = new Set(['credential', 'asserted', 'server-default', 'unknown']);
+
 type StrictToolCallResult =
   | { ok: true; payload: unknown }
-  | { ok: false; reason: 'mcp_tool_error' | 'missing_tool_text' | 'invalid_tool_json' };
+  | { ok: false; reason: 'mcp_tool_error' | 'missing_tool_text' | 'invalid_tool_json'; errorText?: string };
 
 /**
  * Minimal Hythe MCP HTTP client (`POST /mcp` + `GET /agent/whoami`).
@@ -92,14 +94,30 @@ export class HytheHttpClient {
     messageId: string,
     verifiedTenantId: string | null,
   ): Promise<HytheMessageMetadata | null> {
-    const payload = await this.callTool(auth, 'get_message_detail', {
+    const call = await this.callToolStrict(auth, 'get_message_detail', {
       messageId,
       agentId: auth.agentId,
       markAsRead: false,
     });
-    if (!payload || typeof payload !== 'object') return null;
+    if (!call.ok) {
+      // V7-3: Reserve null (message_detail_not_found) strictly for an established absence;
+      // preserve parse/protocol/transient tool errors as thrown failures for bounded retry!
+      if (call.reason === 'mcp_tool_error' && call.errorText && /not found/i.test(call.errorText)) {
+        return null;
+      }
+      throw new Error(
+        `Hythe get_message_detail failed (${call.reason})${call.errorText ? `: ${call.errorText.slice(0, 120)}` : ''}`,
+      );
+    }
+    const payload = call.payload;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      throw new Error('Hythe get_message_detail returned malformed non-object payload');
+    }
     const rec = payload as Record<string, unknown>;
-    if (typeof rec.error === 'string') return null;
+    if (typeof rec.error === 'string') {
+      if (/not found/i.test(rec.error)) return null;
+      throw new Error(`Hythe get_message_detail error: ${rec.error}`);
+    }
 
     const id = typeof rec.id === 'string' ? rec.id : messageId;
     const from = typeof rec.from === 'string' ? rec.from : '';
@@ -250,17 +268,24 @@ export class HytheHttpClient {
       if (opts.sinceIso) {
         toolArgs.since = opts.sinceIso;
       }
-      const payload = await this.callTool(auth, 'get_ai_messages', toolArgs);
+      const listCall = await this.callToolStrict(auth, 'get_ai_messages', toolArgs);
       pagesFetched++;
-      if (!payload || typeof payload !== 'object') {
-        break;
+      if (!listCall.ok) {
+        throw new Error(`Hythe reconcile get_ai_messages failed: ${listCall.reason}`);
+      }
+      const payload = listCall.payload;
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        throw new Error('Hythe reconcile get_ai_messages returned malformed non-object payload');
       }
       const rec = payload as Record<string, unknown>;
-      if (typeof rec.totalMessages === 'number') {
-        totalReported = rec.totalMessages;
+      if (typeof rec.error === 'string') {
+        throw new Error(`Hythe reconcile get_ai_messages error: ${rec.error}`);
       }
       if (!Array.isArray(rec.messages)) {
-        break;
+        throw new Error('Hythe reconcile get_ai_messages returned non-array messages');
+      }
+      if (typeof rec.totalMessages === 'number') {
+        totalReported = rec.totalMessages;
       }
 
       for (const entry of rec.messages) {
@@ -273,6 +298,9 @@ export class HytheHttpClient {
         }
       }
 
+      if (rec.hasMore !== undefined && typeof rec.hasMore !== 'boolean') {
+        throw new Error('Hythe reconcile get_ai_messages returned non-boolean hasMore');
+      }
       const hasMore = rec.hasMore === true;
       const nextOffset = typeof rec.nextOffset === 'number' ? rec.nextOffset : null;
       if (!hasMore) {
@@ -419,11 +447,39 @@ export class HytheHttpClient {
           continue;
         }
 
-        const attributionSource =
-          typeof d.attributionSource === 'string' ? d.attributionSource : 'unknown';
-        const authoredBy = typeof d.authoredBy === 'string' ? d.authoredBy.trim() : '';
+        // V7-2: Validate full-detail object schema BEFORE treating any candidate as a proven non-match!
+        // Object-shaped malformed responses (e.g. `{}`) MUST yield `indeterminate`, NEVER `not_replied`.
+        const detailId = typeof d.id === 'string' ? d.id.trim() : '';
         const from = typeof d.from === 'string' ? d.from.trim() : '';
         const to = typeof d.to === 'string' ? d.to.trim() : '';
+        const attributionSource =
+          typeof d.attributionSource === 'string' ? d.attributionSource : '';
+        const hasValidBodyOrSummary =
+          typeof d.content === 'string' || typeof d.summary === 'string';
+        const authoredByValid =
+          d.authoredBy === undefined || d.authoredBy === null || typeof d.authoredBy === 'string';
+        const timestampValid =
+          d.timestamp === undefined ||
+          (typeof d.timestamp === 'string' && parseHytheTimestampMs(d.timestamp) !== null);
+        const metadataValid =
+          d.metadata === undefined ||
+          d.metadata === null ||
+          (typeof d.metadata === 'object' && !Array.isArray(d.metadata));
+        if (
+          detailId !== replyId ||
+          !from ||
+          !to ||
+          !VALID_ATTRIBUTION_SOURCES.has(attributionSource) ||
+          !hasValidBodyOrSummary ||
+          !authoredByValid ||
+          !timestampValid ||
+          !metadataValid
+        ) {
+          indeterminateReason ??= 'malformed_candidate_detail_schema';
+          continue;
+        }
+
+        const authoredBy = typeof d.authoredBy === 'string' ? d.authoredBy.trim() : '';
         if (attributionSource !== 'credential') continue;
         if (authoredBy !== laneId || from !== laneId) continue;
         if (to !== originalSender) continue;
@@ -460,11 +516,59 @@ export class HytheHttpClient {
         }
       }
 
-      const hasMore = rec.hasMore === true;
-      const nextOffset = typeof rec.nextOffset === 'number' ? rec.nextOffset : null;
+      // V7-2: Validate list pagination completion markers strictly before declaring search complete!
+      if (typeof rec.hasMore !== 'boolean') {
+        return {
+          status: 'indeterminate',
+          replied: false,
+          pagesFetched,
+          truncated: false,
+          reason: 'invalid_pagination_has_more',
+        };
+      }
+      if (
+        rec.totalMessages !== undefined &&
+        (typeof rec.totalMessages !== 'number' ||
+          !Number.isInteger(rec.totalMessages) ||
+          rec.totalMessages < 0)
+      ) {
+        return {
+          status: 'indeterminate',
+          replied: false,
+          pagesFetched,
+          truncated: false,
+          reason: 'invalid_pagination_total_messages',
+        };
+      }
+      const hasMore = rec.hasMore;
       if (!hasMore) {
+        if (rec.nextOffset !== undefined && rec.nextOffset !== null) {
+          return {
+            status: 'indeterminate',
+            replied: false,
+            pagesFetched,
+            truncated: false,
+            reason: 'inconsistent_pagination_next_offset',
+          };
+        }
+        if (
+          typeof rec.totalMessages === 'number' &&
+          offset + rec.messages.length < rec.totalMessages
+        ) {
+          return {
+            status: 'indeterminate',
+            replied: false,
+            pagesFetched,
+            truncated: false,
+            reason: 'inconsistent_pagination_total_messages',
+          };
+        }
         break;
       }
+      const nextOffset =
+        typeof rec.nextOffset === 'number' && Number.isInteger(rec.nextOffset)
+          ? rec.nextOffset
+          : null;
       if (page + 1 >= maxPages || nextOffset === null || nextOffset <= offset) {
         truncated = true;
         break;
@@ -535,7 +639,10 @@ export class HytheHttpClient {
       );
     }
     if (rpc.result?.isError) {
-      return { ok: false, reason: 'mcp_tool_error' };
+      const errorText = typeof rpc.result?.content?.[0]?.text === 'string'
+        ? rpc.result.content[0].text
+        : undefined;
+      return { ok: false, reason: 'mcp_tool_error', errorText };
     }
 
     const text = rpc.result?.content?.[0]?.text;
@@ -555,6 +662,12 @@ export class HytheHttpClient {
     args: Record<string, unknown>,
   ): Promise<unknown> {
     const res = await this.callToolStrict(auth, toolName, args);
-    return res.ok ? res.payload : null;
+    if (res.ok) return res.payload;
+    // V7-3: Preserve parse/protocol failures as thrown errors so metadata/reconcile callers retry
+    // instead of treating malformed tool JSON as missing mail (`null`)!
+    if (res.reason === 'invalid_tool_json' || res.reason === 'missing_tool_text') {
+      throw new Error(`Hythe MCP ${res.reason} calling ${toolName}`);
+    }
+    return null;
   }
 }

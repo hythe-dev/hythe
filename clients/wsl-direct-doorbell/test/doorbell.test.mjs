@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Complete 50-case isolated test suite for Hythe Direct Doorbell (Rev 7).
+ * Complete 54-case isolated test suite for Hythe Direct Doorbell (Rev 8).
  *
  * Covers:
  * - All 13 original cases (adapted to native delivery + read-only pane inspection)
@@ -9,11 +9,12 @@
  * - Cases 26–30: Rev 4 regressions (N1–N5)
  * - Cases 31–41: Rev 5 regressions (R1–R5, D1–D5, M1–M4, freshness-window catch-up)
  * - Cases 42–46: Rev 6 regressions (V5-1 through V5-5)
- * - Cases 47–50: Rev 7 regressions for EVERY Rev 6 review finding V6-1 through V6-4:
- *   V6-1 (Case 47): tri-state completion-proof lookup (MCP isError, malformed list/detail, truncated:true)
- *   V6-2 (Case 48): preserved retry budget & exponential backoff across metadata + prior-reply lookup
- *   V6-3 (Case 49): alive paused publishers never lose service or socket lock ownership (+ write/fsync I/O cleanup)
- *   V6-4 (Case 50): independent-process concurrent stale recovery for both locks + replacement-during-cleanup for binding record
+ * - Cases 47–50: Rev 7 regressions (V6-1 through V6-4)
+ * - Cases 51–54: Rev 8 regressions for EVERY Rev 7 review finding V7-1 through V7-4:
+ *   V7-1 (Case 51): tri-state `/proc` legacy holder scan fails closed on PR_SET_DUMPABLE=0 EACCES & scan errors
+ *   V7-2 (Case 52): object-shaped malformed candidate detail (`{}`) & invalid/inconsistent pagination markers yield indeterminate
+ *   V7-3 (Case 53): malformed tool JSON on task metadata & catch-up reconciliation triggers bounded retry & recovers
+ *   V7-4 (Case 54): missing/failing flock helper & contended-lock timeout clean binding temp record cleanly
  *
  * Runs ONLY on throwaway tmux sockets (NEVER devfleet), with local mock WS/HTTP servers,
  * fake Codex CLI, real TrialLaneLauncher + fake restricted host + real ClaudeChannelMcpServer
@@ -3797,13 +3798,46 @@ async function main() {
         return child;
       }
 
-      // 43a. ServiceInstanceLock: real child creates empty lock via O_CREAT|O_EXCL, gets SIGKILLed -> service recovers!
+      // 43a. Compliant crash-at-publication (service lock): real child acquires kernel `.flock` and
+      //      prepares temp lock, then gets SIGKILLed before publishing -> DirectDoorbellService recovers
+      //      immediately on real `/proc` (even when unrelated PR_SET_DUMPABLE=0 processes exist on host)!
+      const compliantCrashCreator = path.join(caseDir, 'compliant-crash-creator.mjs');
+      fs.writeFileSync(
+        compliantCrashCreator,
+        `
+        import fs from 'node:fs';
+        import path from 'node:path';
+        import { acquireKernelFlock } from ${JSON.stringify(path.join(ROOT_DIR, 'dist/os-lock.js'))};
+        const lockPath = process.argv[2];
+        const guardPath = lockPath + '.flock';
+        const h = acquireKernelFlock(guardPath, { nonBlocking: true });
+        if (!h) process.exit(2);
+        const tmp = path.join(path.dirname(lockPath), '.crash-tmp-' + process.pid);
+        fs.writeFileSync(tmp, '{partial', { mode: 0o600 });
+        process.stdout.write('READY\\n');
+        setInterval(() => { void h; }, 10000);
+        `,
+        'utf8',
+      );
+      async function spawnCompliantAndWaitReady(lockPath) {
+        const child = spawn(process.execPath, [compliantCrashCreator, lockPath], { stdio: ['ignore', 'pipe', 'pipe'] });
+        await new Promise((resolve, reject) => {
+          let buf = '';
+          child.stdout.on('data', (c) => {
+            buf += c.toString('utf8');
+            if (buf.includes('READY')) resolve();
+          });
+          child.once('error', reject);
+          child.once('exit', (code) => reject(new Error(`compliantCrashCreator exited early (${code})`)));
+        });
+        return child;
+      }
+
       const dedupeFileA = path.join(caseDir, 'a-dedupe.json');
       const svcLockPathA = `${dedupeFileA}.lock`;
-      const killerA = await spawnAndWaitReady([svcLockPathA, 'stay-empty']);
+      const killerA = await spawnCompliantAndWaitReady(svcLockPathA);
       killerA.kill('SIGKILL');
       await new Promise((r) => killerA.once('exit', r));
-      assert.equal(fs.statSync(svcLockPathA).size, 0, 'Precondition: empty lock left by SIGKILLed process');
 
       const chA = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'ch-a') });
       const cfgA = makeConfig(caseDir, [makeTrialChannelLane(chA)], { dedupeFile: dedupeFileA });
@@ -3817,22 +3851,51 @@ async function main() {
       }
       assert.equal(fs.existsSync(svcLockPathA), false, 'Service stop must release recovered lock');
 
-      // 43b. Socket publish lock: real child creates empty `.doorbell-trial-claude.sock.lock`, gets SIGKILLed -> channel recovers!
+      // 43a-legacy: Legacy un-flocked 0-byte lock SIGKILLed with clean complete negative /proc scan -> recovers!
+      const dedupeFileALegacy = path.join(caseDir, 'a-legacy-dedupe.json');
+      const svcLockLegacy = `${dedupeFileALegacy}.lock`;
+      const killerALegacy = await spawnAndWaitReady([svcLockLegacy, 'stay-empty']);
+      const cleanProcA = path.join(caseDir, 'clean-proc-a');
+      fs.mkdirSync(cleanProcA, { recursive: true, mode: 0o700 });
+      fs.symlinkSync(`/proc/${killerALegacy.pid}`, path.join(cleanProcA, String(killerALegacy.pid)));
+      killerALegacy.kill('SIGKILL');
+      await new Promise((r) => killerALegacy.once('exit', r));
+      assert.equal(fs.statSync(svcLockLegacy).size, 0, 'Precondition: empty legacy lock left by SIGKILLed process');
+      const legacySvcLock = new ServiceInstanceLock(dedupeFileALegacy, { procRoot: cleanProcA });
+      legacySvcLock.acquire();
+      legacySvcLock.release();
+      assert.equal(fs.existsSync(svcLockLegacy), false, 'Recovered legacy service lock must be released cleanly');
+
+      // 43b. Compliant crash-at-publication (socket publish lock) + legacy clean-scan recovery!
       const sockDirB = path.join(caseDir, 'ch-b');
       fs.mkdirSync(sockDirB, { recursive: true, mode: 0o700 });
       const sockLockPathB = path.join(sockDirB, '.doorbell-trial-claude.sock.lock');
-      const killerB = await spawnAndWaitReady([sockLockPathB, 'stay-empty']);
+      const killerB = await spawnCompliantAndWaitReady(sockLockPathB);
       killerB.kill('SIGKILL');
       await new Promise((r) => killerB.once('exit', r));
-      assert.equal(fs.statSync(sockLockPathB).size, 0, 'Precondition: empty socket publish lock left by SIGKILLed process');
 
       let chB = null;
       try {
         chB = await createIsolatedTrialChannel({ dir: sockDirB });
-        assert.ok(fs.existsSync(chB.socketPath), 'Channel server must recover from SIGKILLed empty socket publish lock');
+        assert.ok(fs.existsSync(chB.socketPath), 'Channel server must recover from SIGKILLed socket publish lock');
       } finally {
         if (chB) await chB.stop();
       }
+
+      const sockLockLegacy = path.join(caseDir, '.legacy-b.sock.lock');
+      const killerBLegacy = await spawnAndWaitReady([sockLockLegacy, 'stay-empty']);
+      const cleanProcB = path.join(caseDir, 'clean-proc-b');
+      fs.mkdirSync(cleanProcB, { recursive: true, mode: 0o700 });
+      fs.symlinkSync(`/proc/${killerBLegacy.pid}`, path.join(cleanProcB, String(killerBLegacy.pid)));
+      killerBLegacy.kill('SIGKILL');
+      await new Promise((r) => killerBLegacy.once('exit', r));
+      assert.equal(fs.statSync(sockLockLegacy).size, 0);
+      const legacySockOk = await withExclusiveSocketPublishLock(
+        sockLockLegacy,
+        async () => 'recovered',
+        { timeoutMs: 500, procRoot: cleanProcB },
+      );
+      assert.equal(legacySockOk, 'recovered');
 
       // 43c. Competing live starter mid-publication MUST NOT be stolen from!
       const dedupeFileC = path.join(caseDir, 'c-dedupe.json');
@@ -4997,6 +5060,542 @@ async function main() {
       const stillRec2 = readLaunchBindingRecord(recFile);
       assert.equal(stillRec2.ok, true);
       assert.equal(stillRec2.record.launchId, rec2.launchId);
+    });
+
+    // =========================================================================
+    // CASE 51 (V7-1): Inaccessible legacy-holder metadata (PR_SET_DUMPABLE=0) & /proc scan errors fail closed
+    // =========================================================================
+    await runCase(51, 'V7-1 uninspectable PR_SET_DUMPABLE=0 legacy holder and /proc scan errors refuse takeover for both locks', async ({ caseDir }) => {
+      const pyHolder = path.join(caseDir, 'dumpable0-holder.py');
+      fs.writeFileSync(
+        pyHolder,
+        `
+import ctypes, os, sys, time
+lock_path = sys.argv[1]
+fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+libc = ctypes.CDLL("libc.so.6")
+PR_SET_DUMPABLE = 4
+rc = libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
+if rc != 0:
+    sys.stderr.write(f"prctl failed: {rc}\\n")
+    sys.exit(2)
+sys.stdout.write("READY\\n")
+sys.stdout.flush()
+while True:
+    time.sleep(10)
+`,
+        'utf8',
+      );
+
+      async function spawnDumpable0(lockPath) {
+        const child = spawn('python3', [pyHolder, lockPath], { stdio: ['ignore', 'pipe', 'pipe'] });
+        await new Promise((resolve, reject) => {
+          let out = '';
+          let err = '';
+          child.stdout.on('data', (c) => {
+            out += c.toString('utf8');
+            if (out.includes('READY')) resolve();
+          });
+          child.stderr.on('data', (c) => (err += c.toString('utf8')));
+          child.once('error', reject);
+          child.once('exit', (code) => reject(new Error(`python3 holder exited early (${code}): ${err}`)));
+        });
+        return child;
+      }
+
+      // Spawn one ordinary inspectable same-UID bystander process so scoped procRoot tests real kernel /proc entries
+      // without interference from unrelated host daemons (e.g. gpg-agent / codex running PR_SET_DUMPABLE=0).
+      const bystander = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000)'], { stdio: 'ignore' });
+      try {
+        // 51a. ServiceInstanceLock: live same-UID PR_SET_DUMPABLE=0 child holds empty lock open -> MUST refuse & preserve inode!
+        const dedupeA = path.join(caseDir, 'dump0-svc.json');
+        const lockA = `${dedupeA}.lock`;
+        const childA = await spawnDumpable0(lockA);
+        const scopedProcA = path.join(caseDir, 'scoped-proc-a');
+        fs.mkdirSync(scopedProcA, { recursive: true, mode: 0o700 });
+        fs.symlinkSync(`/proc/${bystander.pid}`, path.join(scopedProcA, String(bystander.pid)));
+        fs.symlinkSync(`/proc/${childA.pid}`, path.join(scopedProcA, String(childA.pid)));
+        try {
+          const origInoA = fs.lstatSync(lockA).ino;
+          // Test BOTH default real /proc AND scoped procRoot pointing strictly to real /proc/<childA.pid>!
+          assert.throws(
+            () => new ServiceInstanceLock(dedupeA).acquire(),
+            /Refusing to reclaim incomplete service lock with indeterminate holder visibility/i,
+          );
+          assert.throws(
+            () => new ServiceInstanceLock(dedupeA, { procRoot: scopedProcA }).acquire(),
+            /Refusing to reclaim incomplete service lock with indeterminate holder visibility.*proc_fd_dir_unreadable:EACCES/i,
+            'ServiceInstanceLock MUST refuse takeover when same-UID process fd dir returns real kernel EACCES',
+          );
+          assert.equal(fs.existsSync(lockA), true, 'Incomplete lock file must NOT be unlinked');
+          assert.equal(fs.lstatSync(lockA).ino, origInoA, 'Incomplete lock inode must remain untouched');
+        } finally {
+          childA.kill('SIGKILL');
+          await new Promise((r) => childA.once('exit', r));
+        }
+        // After SIGKILL & reap: scoped real-/proc scan completes cleanly with zero holders and recovers!
+        const afterKillA = new ServiceInstanceLock(dedupeA, { procRoot: scopedProcA });
+        afterKillA.acquire();
+        afterKillA.release();
+
+        // 51b. Socket publish lock: live same-UID PR_SET_DUMPABLE=0 child holds empty lock open -> MUST refuse & preserve inode!
+        const sockLockB = path.join(caseDir, '.dump0-sock.lock');
+        const childB = await spawnDumpable0(sockLockB);
+        const scopedProcB = path.join(caseDir, 'scoped-proc-b');
+        fs.mkdirSync(scopedProcB, { recursive: true, mode: 0o700 });
+        fs.symlinkSync(`/proc/${bystander.pid}`, path.join(scopedProcB, String(bystander.pid)));
+        fs.symlinkSync(`/proc/${childB.pid}`, path.join(scopedProcB, String(childB.pid)));
+        try {
+          const origInoB = fs.lstatSync(sockLockB).ino;
+          let entered = false;
+          await assert.rejects(
+            () =>
+              withExclusiveSocketPublishLock(
+                sockLockB,
+                async () => {
+                  entered = true;
+                },
+                { timeoutMs: 500, procRoot: scopedProcB },
+              ),
+            /Refusing to reclaim incomplete socket publish lock with indeterminate holder visibility.*proc_fd_dir_unreadable:EACCES/i,
+          );
+          assert.equal(entered, false, 'Callback must NEVER run when legacy holder visibility is indeterminate');
+          assert.equal(fs.existsSync(sockLockB), true);
+          assert.equal(fs.lstatSync(sockLockB).ino, origInoB);
+        } finally {
+          childB.kill('SIGKILL');
+          await new Promise((r) => childB.once('exit', r));
+        }
+        // After SIGKILL & reap: complete negative scan recovers cleanly!
+        const recoveredB = await withExclusiveSocketPublishLock(sockLockB, async () => 'ok', {
+          timeoutMs: 500,
+          procRoot: scopedProcB,
+        });
+        assert.equal(recoveredB, 'ok');
+      } finally {
+        bystander.kill('SIGKILL');
+        await new Promise((r) => bystander.once('exit', r));
+      }
+
+      // 51c. /proc enumeration failure (`procRoot` missing) -> BOTH locks refuse & preserve empty lock!
+      const badProcRoot = path.join(caseDir, 'nonexistent-proc');
+      const dedupeC = path.join(caseDir, 'badproc-svc.json');
+      const lockC = `${dedupeC}.lock`;
+      fs.writeFileSync(lockC, '', { mode: 0o600 });
+      assert.throws(
+        () => new ServiceInstanceLock(dedupeC, { procRoot: badProcRoot }).acquire(),
+        /indeterminate holder visibility.*proc_readdir_failed/i,
+      );
+      assert.equal(fs.existsSync(lockC), true, 'Service lock must NOT be unlinked on /proc scan error');
+
+      const sockLockD = path.join(caseDir, '.badproc-sock.lock');
+      fs.writeFileSync(sockLockD, '', { mode: 0o600 });
+      await assert.rejects(
+        () =>
+          withExclusiveSocketPublishLock(sockLockD, async () => 'nope', {
+            timeoutMs: 500,
+            procRoot: badProcRoot,
+          }),
+        /indeterminate holder visibility.*proc_readdir_failed/i,
+      );
+      assert.equal(fs.existsSync(sockLockD), true, 'Socket lock must NOT be unlinked on /proc scan error');
+    });
+
+    // =========================================================================
+    // CASE 52 (V7-2): Object-shaped malformed detail (`{}`) & invalid/inconsistent pagination markers -> indeterminate
+    // =========================================================================
+    await runCase(52, 'V7-2 object-shaped malformed candidate detail and invalid/inconsistent pagination markers yield indeterminate without ringing', async ({ caseDir, caseLogs, logger }) => {
+      const scenarios = [
+        {
+          name: 'empty_object_detail',
+          expectErrRe: /malformed_candidate_detail_schema/,
+          handler: ({ toolName, args, rpc }, replyId) => {
+            if (toolName === 'get_message_detail' && args.messageId === replyId) {
+              return {
+                statusCode: 200,
+                body: {
+                  jsonrpc: '2.0',
+                  id: rpc.id,
+                  result: { content: [{ type: 'text', text: '{}' }] },
+                },
+              };
+            }
+            return null;
+          },
+        },
+        {
+          name: 'missing_fields_object_detail',
+          expectErrRe: /malformed_candidate_detail_schema/,
+          handler: ({ toolName, args, rpc }, replyId) => {
+            if (toolName === 'get_message_detail' && args.messageId === replyId) {
+              return {
+                statusCode: 200,
+                body: {
+                  jsonrpc: '2.0',
+                  id: rpc.id,
+                  result: {
+                    content: [
+                      {
+                        type: 'text',
+                        text: JSON.stringify({ id: replyId, from: 'doorbell-trial-claude' }), // missing to, attributionSource, content/summary
+                      },
+                    ],
+                  },
+                },
+              };
+            }
+            return null;
+          },
+        },
+        {
+          name: 'non_boolean_has_more',
+          expectErrRe: /invalid_pagination_has_more/,
+          handler: ({ toolName, args, rpc }) => {
+            if (toolName === 'get_ai_messages' && args.from === 'doorbell-trial-claude') {
+              return {
+                statusCode: 200,
+                body: {
+                  jsonrpc: '2.0',
+                  id: rpc.id,
+                  result: {
+                    content: [
+                      {
+                        type: 'text',
+                        text: JSON.stringify({
+                          messages: [],
+                          hasMore: 'yes',
+                          nextOffset: 20,
+                          totalMessages: 21,
+                        }),
+                      },
+                    ],
+                  },
+                },
+              };
+            }
+            return null;
+          },
+        },
+        {
+          name: 'inconsistent_pagination_markers',
+          expectErrRe: /inconsistent_pagination_/,
+          handler: ({ toolName, args, rpc }) => {
+            if (toolName === 'get_ai_messages' && args.from === 'doorbell-trial-claude') {
+              return {
+                statusCode: 200,
+                body: {
+                  jsonrpc: '2.0',
+                  id: rpc.id,
+                  result: {
+                    content: [
+                      {
+                        type: 'text',
+                        text: JSON.stringify({
+                          messages: [],
+                          hasMore: false,
+                          nextOffset: null,
+                          totalMessages: 21,
+                        }),
+                      },
+                    ],
+                  },
+                },
+              };
+            }
+            return null;
+          },
+        },
+      ];
+
+      for (const sc of scenarios) {
+        const subDir = path.join(caseDir, sc.name);
+        fs.mkdirSync(subDir, { recursive: true, mode: 0o700 });
+        const ch = await createIsolatedTrialChannel({ dir: path.join(subDir, 'ch') });
+        mock.messages.clear();
+        const taskId = `msg-v72-${sc.name}`;
+        const replyId = `reply-v72-${sc.name}`;
+        mock.addMessage(
+          {
+            id: taskId,
+            from: 'grok',
+            authoredBy: 'grok',
+            to: 'doorbell-trial-claude',
+            messageType: 'task',
+            attributionSource: 'credential',
+            timestamp: new Date(Date.now() - 40_000).toISOString(),
+            readAt: new Date(Date.now() - 30_000).toISOString(),
+          },
+          { pushWs: false },
+        );
+        mock.addMessage(
+          {
+            id: replyId,
+            from: 'doorbell-trial-claude',
+            authoredBy: 'doorbell-trial-claude',
+            to: 'grok',
+            messageType: 'response',
+            attributionSource: 'credential',
+            timestamp: new Date(Date.now() - 10_000).toISOString(),
+            content: `Reply citing ${taskId}`,
+          },
+          { pushWs: false },
+        );
+
+        mock.customMcpToolHandler = (req) => sc.handler(req, replyId);
+        const cfg = makeConfig(subDir, [makeTrialChannelLane(ch)], {
+          dedupeFile: path.join(subDir, 'dedupe.json'),
+          maxMetadataFetchRetries: 1,
+          metadataRetryBaseMs: 30,
+          metadataRetryMaxMs: 100,
+        });
+        const svc = new DirectDoorbellService(cfg, logger);
+        svc.start();
+        try {
+          assert.ok(
+            await waitFor(
+              () =>
+                caseLogs.some(
+                  (e) =>
+                    e.event === 'ring_metadata_fetch_gave_up' &&
+                    e.messageId === taskId &&
+                    sc.expectErrRe.test(String(e.error)),
+                ),
+              4000,
+            ),
+            `${sc.name}: must treat malformed response as indeterminate and log bounded give-up`,
+          );
+          assert.equal(ch.getChannelNotifications().length, 0, `${sc.name}: ZERO rings allowed`);
+          assert.equal(svc.getDedupeRecord('doorbell-trial-claude', taskId), undefined, `${sc.name}: must NOT persist completion`);
+        } finally {
+          mock.customMcpToolHandler = null;
+          await svc.stop();
+          await ch.stop();
+        }
+      }
+    });
+
+    // =========================================================================
+    // CASE 53 (V7-3): Malformed tool JSON on metadata & reconciliation retries & recovers (never treated as missing/empty)
+    // =========================================================================
+    await runCase(53, 'V7-3 malformed tool JSON on task metadata and catch-up reconciliation triggers bounded retry and recovers', async ({ caseDir, caseLogs, logger }) => {
+      // 53a. Task metadata returns HTTP 200 JSON-RPC with malformed tool text `{` twice, then succeeds -> recovers ring!
+      const dirA = path.join(caseDir, 'meta-json');
+      fs.mkdirSync(dirA, { recursive: true, mode: 0o700 });
+      const chA = await createIsolatedTrialChannel({ dir: path.join(dirA, 'ch') });
+      let badMetaLeft = 2;
+      mock.customMcpToolHandler = ({ toolName, args, rpc }) => {
+        if (toolName === 'get_message_detail' && args.messageId === 'msg-v73-meta-json' && badMetaLeft > 0) {
+          badMetaLeft--;
+          return {
+            statusCode: 200,
+            body: {
+              jsonrpc: '2.0',
+              id: rpc.id,
+              result: { content: [{ type: 'text', text: '{' }] },
+            },
+          };
+        }
+        return null;
+      };
+      const cfgA = makeConfig(dirA, [makeTrialChannelLane(chA)], {
+        dedupeFile: path.join(dirA, 'dedupe.json'),
+        maxMetadataFetchRetries: 3,
+        metadataRetryBaseMs: 35,
+        metadataRetryMaxMs: 120,
+      });
+      const svcA = new DirectDoorbellService(cfgA, logger);
+      svcA.start();
+      try {
+        assert.ok(await waitFor(() => serviceConnected(svcA, 'doorbell-trial-claude')));
+        mock.addMessage({
+          id: 'msg-v73-meta-json',
+          from: 'grok',
+          authoredBy: 'grok',
+          to: 'doorbell-trial-claude',
+          messageType: 'task',
+          attributionSource: 'credential',
+        });
+        assert.ok(
+          await waitFor(
+            () => svcA.getDedupeRecord('doorbell-trial-claude', 'msg-v73-meta-json')?.status === 'awaiting_reply',
+            5000,
+          ),
+          'Malformed tool JSON on task metadata MUST retry and recover (never drop as message_detail_not_found)',
+        );
+        assert.equal(chA.getChannelNotifications().length, 1);
+        assert.equal(
+          caseLogs.some((e) => e.event === 'ring_rejected' && e.reason === 'message_detail_not_found'),
+          false,
+          'Malformed tool JSON MUST NOT be misclassified as message_detail_not_found',
+        );
+        assert.equal(
+          caseLogs.filter((e) => e.event === 'ring_metadata_fetch_failed' && e.messageId === 'msg-v73-meta-json').length,
+          2,
+        );
+      } finally {
+        mock.customMcpToolHandler = null;
+        await svcA.stop();
+        await chA.stop();
+      }
+
+      // 53b. Catch-up reconciliation returns HTTP 200 JSON-RPC with malformed tool text `{` once, then recovers -> retries & rings!
+      const dirB = path.join(caseDir, 'reconcile-json');
+      fs.mkdirSync(dirB, { recursive: true, mode: 0o700 });
+      const chB = await createIsolatedTrialChannel({ dir: path.join(dirB, 'ch') });
+      mock.messages.clear();
+      mock.addMessage(
+        {
+          id: 'msg-v73-reconcile-json',
+          from: 'grok',
+          authoredBy: 'grok',
+          to: 'doorbell-trial-claude',
+          messageType: 'task',
+          attributionSource: 'credential',
+        },
+        { pushWs: false },
+      );
+      let badReconcileLeft = 1;
+      mock.customMcpToolHandler = ({ toolName, args, rpc }) => {
+        if (toolName === 'get_ai_messages' && !args.from && badReconcileLeft > 0) {
+          badReconcileLeft--;
+          return {
+            statusCode: 200,
+            body: {
+              jsonrpc: '2.0',
+              id: rpc.id,
+              result: { content: [{ type: 'text', text: '{' }] },
+            },
+          };
+        }
+        return null;
+      };
+      const cfgB = makeConfig(dirB, [makeTrialChannelLane(chB)], {
+        dedupeFile: path.join(dirB, 'dedupe.json'),
+        maxReconcileRetries: 3,
+        reconcileRetryBaseMs: 35,
+        reconcileRetryMaxMs: 120,
+      });
+      const svcB = new DirectDoorbellService(cfgB, logger);
+      svcB.start();
+      try {
+        assert.ok(
+          await waitFor(
+            () => svcB.getDedupeRecord('doorbell-trial-claude', 'msg-v73-reconcile-json')?.status === 'awaiting_reply',
+            5000,
+          ),
+          'Malformed tool JSON during catch-up reconcile MUST trigger bounded retry and recover message',
+        );
+        assert.equal(chB.getChannelNotifications().length, 1);
+        assert.ok(caseLogs.some((e) => e.event === 'connect_reconcile_failed'));
+        assert.ok(caseLogs.some((e) => e.event === 'connect_reconcile_retry_scheduled'));
+      } finally {
+        mock.customMcpToolHandler = null;
+        await svcB.stop();
+        await chB.stop();
+      }
+    });
+
+    // =========================================================================
+    // CASE 54 (V7-4): Kernel-flock failure or timeout after temp prep cleans binding temp record cleanly
+    // =========================================================================
+    await runCase(54, 'V7-4 missing flock helper and contended-lock timeout clean binding temp record and reap child', async ({ caseDir }) => {
+      const tpl = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'tpl'), waitReady: true });
+      await tpl.stop();
+
+      // 54a. Missing/failing flock helper after temp record preparation -> rejects, child reaped, ZERO .tmp.* left!
+      const dirA = path.join(caseDir, 'missing-flock');
+      fs.mkdirSync(dirA, { recursive: true, mode: 0o700 });
+      const recFileA = path.join(dirA, 'doorbell-trial-claude.launch.json');
+      const sockA = path.join(dirA, 'doorbell-trial-claude.sock');
+      let spawnedPidA = null;
+      const launcherA = new TrialLaneLauncher({
+        agentId: 'doorbell-trial-claude',
+        socketPath: sockA,
+        bindingRecordFile: recFileA,
+        trialBundle: tpl.trialBundle,
+        sessionBin: process.execPath,
+        sessionPrefixArgs: [FAKE_CLAUDE_HOST_SCRIPT],
+        stdio: ['ignore', 'ignore', 'pipe'],
+        extraEnv: { FAKE_HOST_SKIP_CHANNEL: '1' },
+        beforePublishRecordHook: () => {
+          spawnedPidA = launcherA.getChild()?.pid ?? null;
+        },
+        recordWriteFsOps: {
+          flockOpts: { flockBin: path.join(dirA, 'nonexistent-flock-bin') },
+        },
+      });
+      await assert.rejects(() => launcherA.start(), /Failed to invoke/i);
+      assert.ok(spawnedPidA && spawnedPidA > 0);
+      let aliveA = true;
+      try { process.kill(spawnedPidA, 0); } catch (e) { if (e && e.code === 'ESRCH') aliveA = false; }
+      assert.equal(aliveA, false, 'Spawned child must be stopped & reaped on missing flock helper');
+      assert.equal(fs.existsSync(recFileA), false, 'No final binding record may exist');
+      assert.deepEqual(
+        fs.readdirSync(dirA).filter((n) => n.includes('.tmp.')),
+        [],
+        'ZERO secret-bearing .tmp.* binding records may remain on missing flock helper',
+      );
+
+      // 54b. Contended kernel-flock timeout after temp record preparation -> rejects, child reaped, ZERO .tmp.* left, guard kept!
+      const dirB = path.join(caseDir, 'contended-flock');
+      fs.mkdirSync(dirB, { recursive: true, mode: 0o700 });
+      const recFileB = path.join(dirB, 'doorbell-trial-claude.launch.json');
+      const guardFileB = `${recFileB}.flock`;
+      const sockB = path.join(dirB, 'doorbell-trial-claude.sock');
+      const holdScript = path.join(dirB, 'hold-guard.mjs');
+      fs.writeFileSync(
+        holdScript,
+        `
+        import { acquireKernelFlock } from ${JSON.stringify(path.join(ROOT_DIR, 'dist/os-lock.js'))};
+        const h = acquireKernelFlock(process.argv[2], { nonBlocking: true });
+        if (!h) process.exit(2);
+        process.stdout.write('LOCKED\\n');
+        setInterval(() => { void h; }, 10000);
+        `,
+        'utf8',
+      );
+      const holderB = spawn(process.execPath, [holdScript, guardFileB], { stdio: ['ignore', 'pipe', 'ignore'] });
+      try {
+        await new Promise((resolve, reject) => {
+          holderB.stdout.on('data', (c) => {
+            if (c.toString('utf8').includes('LOCKED')) resolve();
+          });
+          holderB.once('exit', (code) => reject(new Error(`holder exited early (${code})`)));
+        });
+
+        let spawnedPidB = null;
+        const launcherB = new TrialLaneLauncher({
+          agentId: 'doorbell-trial-claude',
+          socketPath: sockB,
+          bindingRecordFile: recFileB,
+          trialBundle: tpl.trialBundle,
+          sessionBin: process.execPath,
+          sessionPrefixArgs: [FAKE_CLAUDE_HOST_SCRIPT],
+          stdio: ['ignore', 'ignore', 'pipe'],
+          extraEnv: { FAKE_HOST_SKIP_CHANNEL: '1' },
+          beforePublishRecordHook: () => {
+            spawnedPidB = launcherB.getChild()?.pid ?? null;
+          },
+          recordWriteFsOps: {
+            flockOpts: { timeoutMs: 120 },
+          },
+        });
+        await assert.rejects(() => launcherB.start(), /Timed out acquiring kernel flock guard/i);
+        assert.ok(spawnedPidB && spawnedPidB > 0);
+        let aliveB = true;
+        try { process.kill(spawnedPidB, 0); } catch (e) { if (e && e.code === 'ESRCH') aliveB = false; }
+        assert.equal(aliveB, false, 'Spawned child must be stopped & reaped on contended lock timeout');
+        assert.equal(fs.existsSync(recFileB), false, 'No final binding record may exist');
+        assert.deepEqual(
+          fs.readdirSync(dirB).filter((n) => n.includes('.tmp.')),
+          [],
+          'ZERO secret-bearing .tmp.* binding records may remain on contended lock timeout',
+        );
+        assert.equal(fs.existsSync(guardFileB), true, 'Persistent .flock guard file remains intact');
+      } finally {
+        holderB.kill('SIGKILL');
+        await new Promise((r) => holderB.once('exit', r));
+      }
     });
 
     console.log(`\nALL ${results.length}/${results.length} CASES PASSED.`);

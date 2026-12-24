@@ -54,7 +54,7 @@ import {
 } from './launch-binding.js';
 import {
   acquireKernelFlock,
-  findOpenFileHolderPid,
+  scanOpenFileHolders,
   type KernelFlockHandle,
 } from './os-lock.js';
 import { expandHomePath } from './secrets.js';
@@ -189,6 +189,7 @@ export async function withExclusiveSocketPublishLock<T>(
   opts: {
     timeoutMs?: number;
     fsOps?: { writeFileSync?: typeof fs.writeFileSync; fsyncSync?: typeof fs.fsyncSync };
+    procRoot?: string;
   } = {},
 ): Promise<T> {
   const timeoutMs = Math.max(50, opts.timeoutMs ?? 4_000);
@@ -314,14 +315,20 @@ export async function withExclusiveSocketPublishLock<T>(
             continue;
           }
 
-          // External/legacy incomplete lock (without flock): NEVER use timestamp/grace as proof of death (V6-3)!
-          const openHolderPid = findOpenFileHolderPid(st.dev, st.ino);
-          if (openHolderPid !== null) {
+          // External/legacy incomplete lock (without flock): NEVER use timestamp/grace as proof of death (V6-3),
+          // AND NEVER treat unreadable `/proc` metadata (e.g. PR_SET_DUMPABLE=0 EACCES) as abandonment (V7-1)!
+          const scan = scanOpenFileHolders(st.dev, st.ino, { procRoot: opts.procRoot });
+          if (scan.status === 'held') {
             externalHolderAlive = true;
             break;
           }
+          if (scan.status === 'indeterminate') {
+            throw new Error(
+              `Refusing to reclaim incomplete socket publish lock with indeterminate holder visibility (${scan.reason}): ${resolvedLockPath}`,
+            );
+          }
 
-          // Proven abandoned (no kernel flock AND no live process holds inode open) -> safe serialized unlink.
+          // Complete negative scan: no kernel flock AND all live same-UID processes verified not holding inode open.
           fs.unlinkSync(resolvedLockPath);
         }
       } catch (err) {

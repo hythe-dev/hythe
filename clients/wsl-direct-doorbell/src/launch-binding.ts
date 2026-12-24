@@ -50,6 +50,8 @@ export interface AtomicWriteFsOps {
   fsyncSync?: typeof fs.fsyncSync;
   renameSync?: typeof fs.renameSync;
   chmodSync?: typeof fs.chmodSync;
+  /** Optional kernel-flock overrides (e.g. missing/failing helper or short contention timeout for V7-4 tests). */
+  flockOpts?: { timeoutMs?: number; flockBin?: string };
 }
 
 export interface FileInodeIdentity {
@@ -456,10 +458,14 @@ export function writeLaunchBindingRecordAtomic(
 
   const tmpPath = `${resolved}.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
   let fd: number | null = null;
+  let renamed = false;
   let ownInode: FileInodeIdentity | null = null;
 
-  // 1. Prepare and fsync private temp file BEFORE acquiring publication flock.
+  // V7-4: Single outer try/finally covers temp preparation, kernel-flock acquisition, AND
+  // publication so ANY failure (including missing/failing flock helper or lock timeout) ALWAYS
+  // cleans this call's secret-bearing temp file while preserving replacement ownership protections!
   try {
+    // 1. Prepare and fsync private temp file BEFORE acquiring publication flock.
     fd = fs.openSync(
       tmpPath,
       fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
@@ -474,7 +480,31 @@ export function writeLaunchBindingRecordAtomic(
     fs.chmodSync(tmpPath, 0o600);
     const tmpStat = fs.lstatSync(tmpPath);
     ownInode = { dev: tmpStat.dev, ino: tmpStat.ino };
-  } catch (err) {
+
+    // 2. Serialize rename + final chmod + post-rename failure cleanup under kernel flock (V6-4).
+    return withKernelFlockSync(
+      bindingRecordFlockPath(resolved),
+      () => {
+        try {
+          renameFn(tmpPath, resolved);
+          renamed = true;
+
+          // Final permission confirmation (if this throws, catch cleans ONLY ownInode while still holding flock!).
+          chmodFn(resolved, 0o600);
+          return ownInode!;
+        } catch (err) {
+          if (renamed && ownInode) {
+            // V5-5 + V6-4: Post-rename failure -> remove ONLY ownInode while still holding kernel flock.
+            removeOwnedBindingRecordIfMatching(resolved, record.launchId, ownInode, {
+              _alreadyHoldingFlock: true,
+            });
+          }
+          throw err;
+        }
+      },
+      fsOps.flockOpts,
+    );
+  } finally {
     if (fd !== null) {
       try {
         fs.closeSync(fd);
@@ -482,42 +512,14 @@ export function writeLaunchBindingRecordAtomic(
         // ignore close error during cleanup
       }
     }
-    try {
-      if (fs.existsSync(tmpPath)) {
-        fs.unlinkSync(tmpPath);
-      }
-    } catch {
-      // ignore temp cleanup error
-    }
-    throw err;
-  }
-
-  // 2. Serialize rename + final chmod + post-rename failure cleanup under kernel flock (V6-4).
-  return withKernelFlockSync(bindingRecordFlockPath(resolved), () => {
-    let renamed = false;
-    try {
-      renameFn(tmpPath, resolved);
-      renamed = true;
-
-      // Final permission confirmation (if this throws, catch cleans ONLY ownInode while still holding flock!).
-      chmodFn(resolved, 0o600);
-      return ownInode!;
-    } catch (err) {
-      if (!renamed) {
-        try {
-          if (fs.existsSync(tmpPath)) {
-            fs.unlinkSync(tmpPath);
-          }
-        } catch {
-          // ignore temp cleanup error
+    if (!renamed) {
+      try {
+        if (fs.existsSync(tmpPath)) {
+          fs.unlinkSync(tmpPath);
         }
-      } else if (ownInode) {
-        // V5-5 + V6-4: Post-rename failure -> remove ONLY ownInode while still holding kernel flock.
-        removeOwnedBindingRecordIfMatching(resolved, record.launchId, ownInode, {
-          _alreadyHoldingFlock: true,
-        });
+      } catch {
+        // ignore temp cleanup error
       }
-      throw err;
     }
-  });
+  }
 }

@@ -1,4 +1,4 @@
-# Hythe Direct Doorbell for WS01 WSL Lanes (Rev 7)
+# Hythe Direct Doorbell for WS01 WSL Lanes (Rev 8)
 
 An outbound-only Node.js/TypeScript service that subscribes to Hythe's Message Hub WebSocket (`port 3004`) on behalf of allowlisted WSL lanes and delivers fixed `[HYTHE RING]` wake notifications ONLY over native push/queue mechanisms — **with tmux typing delivery completely removed**, **never** passing message bodies/previews, **never** auto-resending `unclear` deliveries, and **all 8 lanes disabled (`enabled: false`) by default**.
 
@@ -54,8 +54,8 @@ An outbound-only Node.js/TypeScript service that subscribes to Hythe's Message H
    - Before dispatching a freshness catch-up candidate with no local delivery history, verifies whether Hythe already holds a **credential-attributed recipient reply citing the exact task ID** (`checkLaneReplyCitingMessage`), separating three explicit outcomes: `'replied'` (persists durable `replied` / `already_replied_before_catchup` suppression and does NOT ring), `'not_replied'` (completed non-truncated negative search -> rings once), and `'indeterminate'` (HTTP error, MCP `result.isError`, malformed list/detail, or `truncated: true` -> neither rings nor marks complete; enters bounded exponential retry/give-up without resetting `attempts` or `firstSeenAt` across metadata + prior-reply lookup — V6-1 + V6-2). Read-but-unanswered messages, asserted replies, and replies citing a different task are NOT suppressed.
    - Transient `whoami` or catch-up reconcile errors retry with bounded exponential backoff while connected (`maxReconcileRetries`, logging `connect_reconcile_gave_up` if exhausted).
    - Transient `getMessageMetadata` or `prior_reply_lookup` failures retain the `messageId` with preserved `attempts` and `firstSeenAt` across the combined decision and retry with bounded exponential backoff until resolved, rejected, expired, or `maxMetadataFetchRetries` exhausted (`ring_metadata_fetch_gave_up`).
-4. **OS-backed kernel-`flock(2)` single-instance lock + durable dedupe `(tenant, lane, messageId)` + permanent `unclear` tombstones (F4 + F7 + M3 + V5-2 + V6-3 + V6-4):**
-   - Acquires a long-lived Linux kernel-released `flock(2)` on persistent mode-`0600` `${dedupeFile}.lock.flock` paired with atomic `linkSync` owner metadata (`${dedupeFile}.lock`) **before** loading `DurableDedupeStore`, serializing stale recovery and release across independent OS processes without timestamp/grace guessing (live paused publishers never lose ownership; `SIGKILL` releases immediately).
+4. **OS-backed kernel-`flock(2)` single-instance lock + durable dedupe `(tenant, lane, messageId)` + permanent `unclear` tombstones (F4 + F7 + M3 + V5-2 + V6-3 + V6-4 + V7-1):**
+   - Acquires a long-lived Linux kernel-released `flock(2)` on persistent mode-`0600` `${dedupeFile}.lock.flock` paired with atomic `linkSync` owner metadata (`${dedupeFile}.lock`) **before** loading `DurableDedupeStore`, serializing stale recovery and release across independent OS processes without timestamp/grace guessing (live paused publishers never lose ownership; `SIGKILL` releases immediately). Incomplete legacy/external lock files created without `.flock` are reclaimed ONLY after a complete `/proc/<pid>/fd` negative scan proves zero live holders; unreadable `/proc` metadata (e.g. `PR_SET_DUMPABLE=0` `EACCES`) refuses automatic takeover (operator-assisted cleanup).
    - Persists `in_progress` durably before delivery; `unclear`/`in_progress`/`awaiting_reply` are NEVER evicted by age or capacity; terminal `replied`/`no_reply` are only pruned once strictly older than `maxMessageAgeMs + maxFutureSkewMs`. Orderly `stop()` awaits in-flight deliveries; real `SIGKILL` recovery promotes `in_progress` to `unclear` without resending.
 5. **Credential-attributed, paginated Ring -> Reply verification + late-reply acceptance (F3 + F5 + M4):**
    - Requires `get_message_detail(..., markAsRead: false)` with `attributionSource === "credential"`, `authoredBy === laneId`, `from === laneId`, `to === originalSender`, and `messageId` citation.
@@ -76,8 +76,9 @@ node clients/wsl-direct-doorbell/test/doorbell.test.mjs
 
 ## 5. Install Steps (User-Level `systemd --user`, No `sudo` — Only After Tomas Approves)
 
-1. Build from clean merged `main` checkout on WS01 WSL:
+1. Preflight prerequisites (no install; `/usr/bin/flock` is required by the kernel-backed ownership protocol — startup fails closed if unavailable) and build from clean merged `main` checkout on WS01 WSL:
    ```bash
+   test -x /usr/bin/flock || command -v flock
    cd ~/projects/hythe
    npm ci
    npx tsc -p clients/wsl-direct-doorbell/tsconfig.json
@@ -93,7 +94,7 @@ node clients/wsl-direct-doorbell/test/doorbell.test.mjs
    chmod 0600 ~/.config/hythe/doorbell-trial/settings.json ~/.config/hythe/doorbell-trial/mcp-config.json
    chmod 0700 ~/.config/hythe/doorbell-trial/launch-trial-lane.sh
    ```
-   *(No static channel token file is needed — `trial-launcher.js` generates a fresh ephemeral 256-bit `sessionSecret` and writes mode-`0600` `doorbell-trial-claude.launch.json` per launch, cleaning it up on exit.)*
+   *(No static channel token file is needed — `trial-launcher.js` generates a fresh ephemeral 256-bit `sessionSecret` and writes mode-`0600` `doorbell-trial-claude.launch.json` per launch, cleaning it up on exit. Persistent 0-byte mode-`0600` `.flock` guard files under `~/.local/state/hythe-wsl-direct-doorbell/` and `channels/` coordinate kernel `flock(2)` across processes — **never delete active `.flock` guard files during normal operation or restarts**.)*
 3. Issue a scoped Hythe credential for `doorbell-trial-claude` (`agent:self`, `message:read`, `message:send`, `memory:read` ONLY) during an approved Hythe window, store at `~/.config/hythe/credentials/doorbell-trial-claude.key` (`0600` in `0700` dir), and verify `~/.neural_api_key` is `0400`/`0600` non-symlink.
 4. Run an isolated pre-enable check confirming (a) `claude 2.1.357` launched via `launch-trial-lane.sh` accepts `--dangerously-load-development-channels server:hythe-doorbell-channel --restricted --tools "" --permission-mode dontAsk --strict-mcp-config` under Tomas's account/org policy, and (b) `systemd --user` supports `PrivateTmp=true` on this WSL kernel.
 5. Enable ONLY `doorbell-trial-claude` (`"enabled": true`) in `~/.config/hythe/wsl-direct-doorbell.json` (leaving all 7 existing lanes `"enabled": false`), start the trial session via `launch-trial-lane.sh`, install the unit template with exact absolute paths, and start with `OFF` present first:
