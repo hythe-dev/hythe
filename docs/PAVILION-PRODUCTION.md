@@ -34,7 +34,33 @@ HYTHE_IMAGE='hythe@sha256:<reviewed-digest>' \
 
 Inspect the rendered configuration without printing the protected environment
 file. Confirm the two bind sources exist, have the expected ownership, and that
-the stopped rollback container has been renamed before creating `engram-v1`.
+the `engram-v1` name is available for the replacement. Renaming the stopped
+container frees that name but does not protect the container from Compose.
+
+## Compose project identity and rollback retention
+
+Compose identifies managed containers by project and service labels, including
+`com.docker.compose.project` and `com.docker.compose.service`; a Docker rename
+does not change those labels. Running Compose under the same project name can
+therefore remove a renamed rollback container while reconciling that service.
+During the December 23, 2026 doorbell pilot deployment, this removed
+`engram-v1-rollback-015-3239169-20260815T014333Z`.
+
+Before an approved cutover, record the effective Compose project name and the
+old container's project/service labels, then review which existing containers
+the invocation will manage. Do not assume a rename isolates the rollback
+container. A different project name requires a reviewed deployment plan too:
+fixed container names, networks, ports and bind mounts can still conflict.
+
+Retain the old immutable image reference and verified image ID, protected
+runtime/Compose configuration, mount/network/UID details and a consistent,
+verified database backup independently of the stopped container. Rollback must
+be able to recreate the old runtime from these artifacts if Compose removes
+the container. Verify the rollback set again after cutover.
+
+The [Compose 5.3.1 label filters](https://github.com/docker/compose/blob/v5.3.1/pkg/compose/filters.go)
+and [service reconciliation](https://github.com/docker/compose/blob/v5.3.1/pkg/compose/convergence.go)
+show why container renaming is insufficient.
 
 ## Acceptance and rollback gate
 
@@ -44,10 +70,14 @@ not sufficient to promote the deployment.
 
 After startup, require zero restarts, authenticated MCP discovery, authenticated
 WebSocket operation, unauthenticated rejection on both transports, and SQLite
-`quick_check` plus `integrity_check`. Keep the previous image, stopped container,
-and verified backup through the soak window. If any gate fails, stop the new
-container and restore the entire verified database backup before starting the
-rollback container; never merge rows manually.
+`quick_check` plus `integrity_check`. Keep the independent rollback artifacts
+above through the soak window; retain the stopped container only with a
+verified preservation plan. If any gate fails, stop the new container and use
+the reviewed rollback procedure, recreating the old runtime if its container
+was removed. A binary rollback alone need not restore data; if a database
+restore is necessary, preserve later accepted mail and follow the verified
+backup procedure in the [pilot rollback guide](WAKE-PLATFORM-PILOT.md).
+Never merge rows manually.
 
 For each identity-enforcement phase, require `/agent/whoami` to attest the
 exact case-sensitive agent ID and an authorization mode at least as strict as
