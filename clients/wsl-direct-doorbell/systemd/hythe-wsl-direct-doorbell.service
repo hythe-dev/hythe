@@ -1,0 +1,29 @@
+# TEMPLATE ONLY — DO NOT INSTALL OR ENABLE WITHOUT TOMAS'S EXPLICIT APPROVAL.
+# User-level systemd unit (no sudo): ~/.config/systemd/user/hythe-wsl-direct-doorbell.service
+#
+# Before enabling:
+# 1. Replace %h/projects/hythe with your exact Hythe checkout path (and build with `npx tsc -p clients/wsl-direct-doorbell/tsconfig.json`).
+# 2. Replace ExecStart's node binary with your exact NVM/system Node >=20.9 path (e.g. `which node`).
+# 3. Copy config.example.json to ~/.config/hythe/wsl-direct-doorbell.json (chmod 0600) and verify secret file modes (0400/0600).
+
+[Unit]
+Description=Hythe Direct Doorbell for WS01 WSL tmux lanes (outbound WS only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/projects/hythe
+Environment=NODE_ENV=production
+Environment=HYTHE_DOORBELL_CONFIG=%h/.config/hythe/wsl-direct-doorbell.json
+ExecStart=/usr/bin/env node %h/projects/hythe/clients/wsl-direct-doorbell/dist/index.js --config %h/.config/hythe/wsl-direct-doorbell.json
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

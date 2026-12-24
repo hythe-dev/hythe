@@ -1,0 +1,83 @@
+{
+  "messageHubWsUrl": "ws://100.122.194.64:3004",
+  "hytheHttpUrl": "http://100.122.194.64:6174",
+  "apiKeyFile": "~/.neural_api_key",
+  "tmuxSocket": "devfleet",
+  "dedupeFile": "~/.local/state/hythe-wsl-direct-doorbell/dedupe.json",
+  "offSwitchFile": "~/.local/state/hythe-wsl-direct-doorbell/OFF",
+  "logFile": "~/.local/state/hythe-wsl-direct-doorbell/doorbell.jsonl",
+  "allowedSenders": [
+    "claude-desktop-ws01",
+    "grok"
+  ],
+  "allowedMessageTypes": [
+    "task",
+    "query"
+  ],
+  "maxRingsPerHourPerLane": 6,
+  "rateLimitWindowMs": 3600000,
+  "heartbeatIntervalMs": 22000,
+  "reconnectBaseMs": 1000,
+  "reconnectMaxMs": 30000,
+  "pendingPollIntervalMs": 1500,
+  "maxHoldMs": 300000,
+  "enterDelayMs": 120,
+  "postDeliverDelayMs": 250,
+  "httpTimeoutMs": 10000,
+  "catchUpOnInitialConnect": false,
+  "lanes": [
+    {
+      "agentId": "claude-hythe",
+      "tmuxTarget": "claude-hythe:0.0",
+      "enabled": true,
+      "expectedCommands": ["claude"],
+      "permissionBypassing": true
+    },
+    {
+      "agentId": "codex-hythe",
+      "tmuxTarget": "codex-hythe:0.0",
+      "enabled": true,
+      "expectedCommands": ["codex"],
+      "permissionBypassing": true
+    },
+    {
+      "agentId": "agy-hythe",
+      "tmuxTarget": "agy-hythe:0.0",
+      "enabled": true,
+      "expectedCommands": ["agy"],
+      "permissionBypassing": true
+    },
+    {
+      "agentId": "claude-portal",
+      "tmuxTarget": "claude-portal:0.0",
+      "enabled": false,
+      "expectedCommands": ["claude"],
+      "permissionBypassing": false,
+      "limitsText": "Limits: read-and-reply only; ask Tomas first before any external action or state change."
+    },
+    {
+      "agentId": "codex-portal",
+      "tmuxTarget": "codex-portal:0.0",
+      "enabled": false,
+      "expectedCommands": ["codex"],
+      "permissionBypassing": true,
+      "limitsText": "Limits: read-and-reply only; ask Tomas first before installs/restarts/merges/deletes, Pavilion/n8n changes, external sends/posts, sudo, or printing secrets."
+    },
+    {
+      "agentId": "claude-ascend",
+      "tmuxTarget": "ascend-site:0.0",
+      "enabled": false,
+      "expectedCommands": ["claude"],
+      "permissionBypassing": false,
+      "limitsText": "Limits: read-and-reply only; ask Tomas first before any external action or state change."
+    },
+    {
+      "agentId": "codex-ascend",
+      "tmuxTarget": "ascend-site:1.0",
+      "enabled": false,
+      "expectedCommands": ["codex"],
+      "permissionBypassing": true,
+      "limitsText": "Limits: read-and-reply only; ask Tomas first before installs/restarts/merges/deletes, Pavilion/n8n changes, external sends/posts, sudo, or printing secrets."
+    }
+  ]
+}
