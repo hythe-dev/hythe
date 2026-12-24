@@ -1,7 +1,7 @@
 import { WebSocketServer, WebSocket } from 'ws';
 import { EventEmitter } from 'events';
 import { createServer, type IncomingMessage, type Server as HttpServer } from 'http';
-import { isValidApiKeyFormat, safeKeyEqual } from '../middleware/security.js';
+import { isAgentOnlyAuthEnabled, isValidApiKeyFormat, safeKeyEqual } from '../middleware/security.js';
 import { getTenantManager } from '../tenant/index.js';
 import { DEFAULT_MESSAGE_HUB_PORT } from './config.js';
 import type { AgentAuthMode } from '../agent-auth/types.js';
@@ -22,9 +22,11 @@ export interface MessageHubPrincipal {
   agentId: string;
   tenantId: string;
   credentialId: string | null;
+  allowedTools: string[] | null;
   baseAuth:
     | { kind: 'deployment_key' }
-    | { kind: 'tenant_key'; keyId: string };
+    | { kind: 'tenant_key'; keyId: string }
+    | { kind: 'agent_key' };
 }
 
 interface AuthenticatedHubRequest extends IncomingMessage {
@@ -83,6 +85,41 @@ function authenticateMessageHubRequest(
   const authorization = headerValue(request, 'authorization') || '';
   const bearerKey = authorization.replace(/^Bearer\s+/i, '');
   const providedKey = headerValue(request, 'x-api-key') || bearerKey || query.get('api_key') || '';
+  const agentToken = headerValue(request, 'x-hythe-agent-key');
+
+  // HYT-47 Option B: Narrow agent-only WebSocket auth (OFF BY DEFAULT).
+  // Applies ONLY when NO base API key / Authorization header was supplied,
+  // `HYTHE_ENABLE_AGENT_ONLY_AUTH=1`, AND the principal has BOTH
+  // `allowAgentOnlyAuth === true` AND `allowMessageHubWs === true`.
+  if (!providedKey && !authorization && agentToken != null) {
+    if (!isAgentOnlyAuthEnabled() || !credentialStore) return null;
+    const validation = credentialStore.validateCredential({
+      token: agentToken,
+      updateLastUsed: false,
+    });
+    if (!validation.valid) return null;
+    if (claimedAgentId && claimedAgentId !== validation.principal.agentId) return null;
+    const policy = credentialStore.getPrincipalPolicy(
+      validation.principal.tenantId,
+      validation.principal.agentId,
+    );
+    if (policy?.allowAgentOnlyAuth !== true || policy.allowMessageHubWs !== true) return null;
+    if (policy.allowedTools != null && !policy.allowedTools.includes('get_ai_messages')) return null;
+    if (
+      !validation.credential.scopes.includes('*')
+      && !validation.credential.scopes.includes('message:read')
+      && !validation.credential.scopes.includes('message:*')
+    ) return null;
+    credentialStore.markCredentialUsed(validation.credential.credentialId);
+    return {
+      agentId: validation.principal.agentId,
+      tenantId: validation.principal.tenantId,
+      credentialId: validation.credential.credentialId,
+      allowedTools: policy.allowedTools ? [...policy.allowedTools] : null,
+      baseAuth: { kind: 'agent_key' },
+    };
+  }
+
   if (!isValidApiKeyFormat(providedKey)) return null;
 
   // Match HTTP auth ordering: tenant keys first, then the legacy env key.
@@ -111,7 +148,6 @@ function authenticateMessageHubRequest(
   }
   if (baseAuth == null) return null;
 
-  const agentToken = headerValue(request, 'x-hythe-agent-key');
   if (agentToken != null) {
     if (!credentialStore) return null;
     const validation = credentialStore.validateCredential({
@@ -121,6 +157,9 @@ function authenticateMessageHubRequest(
     });
     if (!validation.valid) return null;
     if (claimedAgentId && claimedAgentId !== validation.principal.agentId) return null;
+    const policy = credentialStore.getPrincipalPolicy(tenantId, validation.principal.agentId);
+    if (policy && !policy.allowMessageHubWs) return null;
+    if (policy?.allowedTools != null && !policy.allowedTools.includes('get_ai_messages')) return null;
     if (
       !validation.credential.scopes.includes('*')
       && !validation.credential.scopes.includes('message:read')
@@ -131,17 +170,23 @@ function authenticateMessageHubRequest(
       agentId: validation.principal.agentId,
       tenantId,
       credentialId: validation.credential.credentialId,
+      allowedTools: policy?.allowedTools ? [...policy.allowedTools] : null,
       baseAuth,
     };
   }
 
   if (!claimedAgentId || agentAuthMode === 'required') return null;
+  let legacyAllowedTools: string[] | null = null;
   if (credentialStore) {
     const principal = credentialStore.getPrincipal(tenantId, claimedAgentId);
     if (principal?.enforcementState === 'disabled') return null;
     if (agentAuthMode === 'mixed' && principal?.enforcementState === 'enforced') return null;
+    const policy = credentialStore.getPrincipalPolicy(tenantId, claimedAgentId);
+    if (policy && !policy.allowMessageHubWs) return null;
+    if (policy?.allowedTools != null && !policy.allowedTools.includes('get_ai_messages')) return null;
+    legacyAllowedTools = policy?.allowedTools ? [...policy.allowedTools] : null;
   }
-  return { agentId: claimedAgentId, tenantId, credentialId: null, baseAuth };
+  return { agentId: claimedAgentId, tenantId, credentialId: null, allowedTools: legacyAllowedTools, baseAuth };
 }
 
 // Connected client information
@@ -150,6 +195,7 @@ interface ConnectedClient {
   agentId: string;
   tenantId: string;
   credentialId: string | null;
+  allowedTools: string[] | null;
   baseAuth: MessageHubPrincipal['baseAuth'];
   lastHeartbeat: Date;
   subscriptions: Set<string>; // Agent IDs this client wants notifications for
@@ -252,6 +298,9 @@ export class MessageHubWebSocketServer extends EventEmitter {
   }
 
   private isPrincipalActive(principal: MessageHubPrincipal): boolean {
+    if (principal.baseAuth.kind === 'agent_key') {
+      if (!isAgentOnlyAuthEnabled()) return false;
+    }
     if (principal.baseAuth.kind === 'tenant_key') {
       try {
         const record = getTenantManager().getApiKeyById(principal.baseAuth.keyId);
@@ -264,6 +313,12 @@ export class MessageHubWebSocketServer extends EventEmitter {
       } catch {
         return false;
       }
+    }
+    if (this.credentialStore) {
+      const policy = this.credentialStore.getPrincipalPolicy(principal.tenantId, principal.agentId);
+      if (policy && !policy.allowMessageHubWs) return false;
+      if (policy?.allowedTools != null && !policy.allowedTools.includes('get_ai_messages')) return false;
+      if (principal.baseAuth.kind === 'agent_key' && policy?.allowAgentOnlyAuth !== true) return false;
     }
     if (principal.credentialId != null) {
       return Boolean(this.credentialStore?.isCredentialBindingActive({
@@ -284,6 +339,7 @@ export class MessageHubWebSocketServer extends EventEmitter {
       agentId: client.agentId,
       tenantId: client.tenantId,
       credentialId: client.credentialId,
+      allowedTools: client.allowedTools,
       baseAuth: client.baseAuth,
     });
   }
@@ -355,6 +411,7 @@ export class MessageHubWebSocketServer extends EventEmitter {
       agentId: principal.agentId,
       tenantId: principal.tenantId,
       credentialId: principal.credentialId,
+      allowedTools: principal.allowedTools,
       baseAuth: principal.baseAuth,
       lastHeartbeat: new Date(),
       subscriptions: new Set()
@@ -518,7 +575,15 @@ export class MessageHubWebSocketServer extends EventEmitter {
       
       case 'agent.online':
       case 'agent.offline':
-        // Notify all clients about agent status changes
+        // HYT-47 Option B: Do not leak other agents' online/offline status to
+        // policy-restricted principals whose allowlist excludes `get_agent_status`.
+        if (
+          client.allowedTools != null
+          && !client.allowedTools.includes('get_agent_status')
+          && event.agentId !== client.agentId
+        ) {
+          return false;
+        }
         return event.tenantId === client.tenantId;
       
       case 'heartbeat':

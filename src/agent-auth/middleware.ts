@@ -52,6 +52,13 @@ export function createAgentCredentialMiddleware(
     const tenantReq = req as TenantRequest;
     const context = tenantReq.requestContext;
 
+    // Narrow agent-only auth (HYT-47 Option B) already validated and bound
+    // `context.agentPrincipal` inside `createAuthMiddleware`.
+    if (context?.authType === 'agent_key' && context.agentPrincipal != null) {
+      next();
+      return;
+    }
+
     if (hasAgentKeyInQuery(req)) {
       res.status(400).json({
         error: 'Bad Request',
@@ -134,11 +141,18 @@ export function createAgentCredentialMiddleware(
     // assertion have all succeeded.
     store.markCredentialUsed(validation.credential.credentialId);
 
+    const policy = store.getPrincipalPolicy(
+      validation.principal.tenantId,
+      validation.principal.agentId,
+    );
     context.agentPrincipal = {
       agentId: validation.principal.agentId,
       credentialId: validation.credential.credentialId,
       scopes: [...validation.credential.scopes],
       enforcementState: validation.principal.enforcementState,
+      allowAgentOnlyAuth: policy?.allowAgentOnlyAuth ?? false,
+      allowedTools: policy?.allowedTools ? [...policy.allowedTools] : null,
+      allowMessageHubWs: policy?.allowMessageHubWs ?? true,
     };
     next();
   };

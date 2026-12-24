@@ -6,10 +6,12 @@ import type {
   AgentCredential,
   AgentCredentialValidation,
   AgentPrincipal,
+  AgentPrincipalPolicy,
   AgentPrincipalState,
 } from './types.js';
 
 const ID_PATTERN = /^[A-Za-z0-9_.:-]+$/;
+const TOOL_NAME_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
 const SCOPE_PATTERN = /^[A-Za-z0-9*_.:-]+$/;
 const TOKEN_PATTERN = /^hya1_([a-f0-9]{24})_([A-Za-z0-9_-]{43})$/;
 const DUMMY_HASH = Buffer.alloc(32, 0xa5);
@@ -111,6 +113,43 @@ function mapCredential(row: any): AgentCredential {
   };
 }
 
+function mapPolicy(row: any): AgentPrincipalPolicy {
+  let allowedTools: string[] | null = null;
+  if (typeof row.allowed_tools_json === 'string') {
+    try {
+      const parsed = JSON.parse(row.allowed_tools_json);
+      if (Array.isArray(parsed) && parsed.every((tool) => typeof tool === 'string')) {
+        allowedTools = parsed;
+      }
+    } catch {
+      allowedTools = [];
+    }
+  }
+  return {
+    tenantId: row.tenant_id,
+    agentId: row.agent_id,
+    allowAgentOnlyAuth: row.allow_agent_only_auth === 1,
+    allowedTools,
+    allowMessageHubWs: row.allow_message_hub_ws !== 0,
+    updatedAt: row.updated_at,
+    updatedBy: row.updated_by,
+  };
+}
+
+function normalizeAllowedTools(tools: readonly string[] | null | undefined): string[] | null {
+  if (tools == null) return null;
+  if (!Array.isArray(tools) || tools.length < 1 || tools.length > 64) {
+    throw new Error('allowedTools must be null or contain 1-64 tool names');
+  }
+  const normalized = Array.from(new Set(tools)).sort();
+  for (const tool of normalized) {
+    if (typeof tool !== 'string' || !TOOL_NAME_PATTERN.test(tool)) {
+      throw new Error(`invalid tool name in allowedTools: ${String(tool)}`);
+    }
+  }
+  return normalized;
+}
+
 export interface IssueAgentCredentialInput {
   tenantId: string;
   agentId: string;
@@ -173,6 +212,73 @@ export class AgentCredentialStore {
       `SELECT * FROM agent_principals WHERE tenant_id = ? AND agent_id = ?`
     ).get(tenantId, agentId);
     return row ? mapPrincipal(row) : null;
+  }
+
+  getPrincipalPolicy(tenantId: string, agentId: string): AgentPrincipalPolicy | null {
+    const row = this.db.prepare(
+      `SELECT tenant_id, agent_id, allow_agent_only_auth, allowed_tools_json,
+              allow_message_hub_ws, updated_at, updated_by
+       FROM agent_principal_policies
+       WHERE tenant_id = ? AND agent_id = ?`
+    ).get(tenantId, agentId);
+    return row ? mapPolicy(row) : null;
+  }
+
+  setPrincipalPolicy(input: {
+    tenantId: string;
+    agentId: string;
+    allowAgentOnlyAuth?: boolean;
+    allowedTools?: readonly string[] | null;
+    allowMessageHubWs?: boolean;
+    actor: string;
+    now?: string;
+  }): AgentPrincipalPolicy {
+    const tenantId = validateOpaqueId(input.tenantId, 'tenantId', 128);
+    const agentId = validateOpaqueId(input.agentId, 'agentId');
+    const actor = validateActor(input.actor);
+    const now = parseTimestamp(input.now ?? new Date().toISOString(), 'now');
+    const principal = this.getPrincipal(tenantId, agentId);
+    if (!principal) throw new Error('principal not found');
+
+    const existing = this.getPrincipalPolicy(tenantId, agentId);
+    const allowAgentOnlyAuth = input.allowAgentOnlyAuth !== undefined
+      ? Boolean(input.allowAgentOnlyAuth)
+      : (existing?.allowAgentOnlyAuth ?? false);
+    const allowedTools = input.allowedTools !== undefined
+      ? normalizeAllowedTools(input.allowedTools)
+      : (existing?.allowedTools ?? null);
+    const allowMessageHubWs = input.allowMessageHubWs !== undefined
+      ? Boolean(input.allowMessageHubWs)
+      : (existing?.allowMessageHubWs ?? true);
+
+    this.db.prepare(
+      `INSERT INTO agent_principal_policies (
+         tenant_id, agent_id, allow_agent_only_auth, allowed_tools_json,
+         allow_message_hub_ws, updated_at, updated_by
+       ) VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (tenant_id, agent_id) DO UPDATE SET
+         allow_agent_only_auth = excluded.allow_agent_only_auth,
+         allowed_tools_json = excluded.allowed_tools_json,
+         allow_message_hub_ws = excluded.allow_message_hub_ws,
+         updated_at = excluded.updated_at,
+         updated_by = excluded.updated_by`
+    ).run(
+      tenantId,
+      agentId,
+      allowAgentOnlyAuth ? 1 : 0,
+      allowedTools == null ? null : JSON.stringify(allowedTools),
+      allowMessageHubWs ? 1 : 0,
+      now,
+      actor,
+    );
+    return this.getPrincipalPolicy(tenantId, agentId)!;
+  }
+
+  clearPrincipalPolicy(tenantId: string, agentId: string): boolean {
+    const res = this.db.prepare(
+      `DELETE FROM agent_principal_policies WHERE tenant_id = ? AND agent_id = ?`
+    ).run(tenantId, agentId);
+    return res.changes > 0;
   }
 
   setPrincipalState(input: {

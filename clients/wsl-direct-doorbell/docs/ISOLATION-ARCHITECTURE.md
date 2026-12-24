@@ -1,0 +1,176 @@
+# Option B Server-Side Enforcement & Credential Isolation Architecture (HYT-47)
+
+> **STATUS:** Built and verified in isolated tests on local branch `feat/doorbell-server-limits-b`
+> (Option B selected by Claude at 2:46 PM CT and approved for draft build by Tomas at 2:47 PM CT).
+> **NOT merged, NOT deployed to Pavilion, NOT installed on WS01.**
+
+---
+
+## 1. Why Option B Was Needed (Pre-Option-B Server Boundary)
+
+On `origin/main` (`61d3c769`):
+1. `src/unified-neural-mcp-server.ts` mounted `authMiddleware` unconditionally before
+   `createAgentCredentialMiddleware`.
+2. `src/middleware/security.ts` required valid base authentication (an accepted Auth0 JWT,
+   a tenant API key when `MULTI_TENANT_ENABLED=true`, or the deployment `API_KEY`/`NEURAL_API_KEY`
+   via `x-api-key` or non-JWT `Authorization: Bearer`), rejecting requests lacking base auth with
+   HTTP `401 API_KEY_MISSING`.
+3. `src/agent-auth/middleware.ts` refused `X-Hythe-Agent-Key` without an already-authenticated
+   base `requestContext` with HTTP `401 AGENT_BASE_AUTH_REQUIRED`.
+
+As a result, any API-key client bridge had to hold the shared deployment `API_KEY`
+(`~/.neural_api_key`), and client-side tool/reply enforcement sat inside the same Linux UID
+as Claude.
+
+---
+
+## 2. How Option B Enforces Limits Inside the Hythe Server
+
+All tool, credential, and reply-once limits are now enforced authoritatively in the Hythe server:
+
+1. **Narrow Per-Agent Credential Path (OFF BY DEFAULT):**
+   - Controlled globally by `HYTHE_ENABLE_AGENT_ONLY_AUTH=1` (unset / `0` = completely disabled).
+   - Controlled per principal in SQLite (`agent_principal_policies.allow_agent_only_auth = 1`),
+     configured only via the offline operator CLI (`hythe-agent-auth set-policy`), never by any
+     client request or header.
+   - Activates ONLY when:
+     - `HYTHE_ENABLE_AGENT_ONLY_AUTH === '1'`,
+     - NO base credential header/query (`x-api-key`, `Authorization`, `api_key`) was presented
+       (so an invalid JWT or invalid API key **never** falls back to agent-only auth),
+     - `X-Hythe-Agent-Key` verifies against an active credential in `agent_credentials`,
+     - the principal's policy has `allowAgentOnlyAuth === true`, AND
+     - the route is strictly in the narrow allowlist: `POST /mcp`, `GET /agent/whoami`,
+       `GET /api/tools`, or `POST /api/tools/:toolName` (all other HTTP routes return
+       `403 AGENT_ONLY_ROUTE_FORBIDDEN`).
+   - Every other client and auth mode (`observe`, `required`, base API key, tenant key, JWT)
+     works identically to `main`.
+
+2. **Server-Side Per-Principal Tool Allowlist (`tools/list`, `tools/call`, `/api/tools`, Message Hub WS):**
+   - Stored in `agent_principal_policies.allowed_tools_json`.
+   - For `doorbell-trial-claude`, configured to the exact 6-tool set (`DOORBELL_TRIAL_ALLOWED_TOOLS`):
+     1. `get_ai_messages`
+     2. `get_message_detail`
+     3. `search_entities`
+     4. `get_entity_detail`
+     5. `get_current_observation`
+     6. `reply_to_ring`
+   - `tools/list` and `GET /api/tools` return **only** those 6 tools for that principal.
+     Principals without an `allowed_tools` policy keep the exact unchanged default tool set
+     (and do NOT see `reply_to_ring` unless explicitly allowed).
+   - Direct `tools/call` or `POST /api/tools/:toolName` for any other tool (`begin_session`,
+     `end_session`, `resume`, `discover_related_context`, `get_agent_status`,
+     `get_entity_neighborhood`, `set_agent_identity`, `send_ai_message`, `archive_messages`,
+     `create_entities`, `add_observations`, `register_agent`, `unregister_agent`, `checkpoint`,
+     etc.) is rejected at `bindAgentInvocation()` with `403 AGENT_TOOL_NOT_ALLOWED` (JSON-RPC `-32003`).
+   - `resources/read` and `resources/templates/list` also respect `allowedTools` (e.g., blocking
+     `engram://snapshot/*` and `engram://handoff/*` when `resume` is not allowed).
+   - **Message Hub WebSocket (`src/message-hub/websocket-server.ts`):**
+     - Refuses upgrade whenever `policy.allowMessageHubWs === false` OR `get_ai_messages` is not
+       allowed — even if a caller also presents the shared base key.
+     - When `HYTHE_ENABLE_AGENT_ONLY_AUTH=1` and `policy.allowAgentOnlyAuth && policy.allowMessageHubWs`,
+       supports narrow agent-only WS upgrade, enforces own-mailbox subscription only, and suppresses
+       other agents' `agent.online`/`agent.offline` presence broadcasts unless `get_agent_status`
+       is in `allowedTools`.
+
+3. **Single-Transaction `reply_to_ring(messageId, body)`:**
+   - Implemented in `MemoryManager.replyToRing()` inside ONE SQLite `BEGIN IMMEDIATE` transaction.
+   - Rejects any argument other than `messageId` and `body` (no `to`, `recipient`, `broadcast`,
+     `wakeTarget`, or `from` overrides).
+   - Verifies inside the transaction that `messageId` exists in `ai_messages` for `tenant_id`,
+     is addressed directly to the authenticated `laneAgentId` (never broadcast `*`), is active
+     (not archived or superseded), and has a valid non-self original sender.
+   - Enforces at-most-one reply per ring via `PRIMARY KEY (tenant_id, lane_agent_id, ring_message_id)`
+     in `ring_replies` AND inserts the reply into `ai_messages` (`message_type = 'response'`,
+     `priority = 'normal'`, `to_agent = original.from_agent`, ZERO `wake_outbox` enqueue) in the
+     same transaction.
+   - Even after a client timeout, crash, concurrent duplicate call, or post-commit error, SQLite's
+     PK constraint makes a second reply impossible (`RING_ALREADY_REPLIED`).
+
+4. **Custom Client Bridge Dropped (Zero Schema Drift):**
+   - Because Option B enforces auth, the 6-tool allowlist, and transactional `reply_to_ring`
+     inside Hythe, the custom client bridge (`trial-hythe-bridge.ts`), client ring ledger
+     (`ring-ledger.ts`), and Option A IPC prototype (`constrained-bridge-ipc.ts`) are no longer
+     needed and have been removed.
+   - The trial lane now uses Hythe's standard `mcp-stdio-http-bridge.cjs` with:
+     - `HYTHE_AGENT_ID=doorbell-trial-claude`
+     - `HYTHE_AGENT_KEY_FILE=/home/tomcat65/.config/hythe/credentials/doorbell-trial-claude.key`
+     - `HYTHE_DISABLE_AUTO_REGISTER=1`
+     - **ZERO** shared base key (`-u API_KEY -u HYTHE_API_KEY -u ENGRAM_API_KEY -u HYTHE_API_KEY_FILE`)
+   - Because `mcp-stdio-http-bridge.cjs` forwards `tools/list` and `tools/call` verbatim from the
+     real server, the `get_entity_detail(name)` vs `{ ids, names, entity }` drift bug is eliminated
+     structurally — and verified by a real-server + bridge child-process schema-drift test in
+     `tests/contract-doorbell-option-b.test.ts`.
+
+---
+
+## 3. Delivered-Proof Decision for `reply_to_ring`
+
+**Decision:** The Hythe server does **NOT** require a separate client-supplied "ring was delivered"
+attestation before accepting `reply_to_ring(messageId, body)`.
+
+**Reasoning:**
+1. **Security:** Inside the `BEGIN IMMEDIATE` transaction, the server authoritatively proves:
+   - `messageId` exists in `ai_messages` for this tenant,
+   - `to_agent` is strictly this authenticated `laneAgentId` (never another agent, never broadcast),
+   - the message is active (not archived or superseded),
+   - the recipient of the reply is forced to `original.from_agent` (never caller-chosen),
+   - `wakeTarget` is never permitted (zero `wake_outbox` side effects), and
+   - `ring_replies` PK guarantees at most one reply per `(tenant_id, lane_agent_id, ring_message_id)`.
+   Adding a client-submitted delivery proof from the lane would be self-attested and add zero
+   security against a compromised lane.
+2. **Reliability & Coupling:** Requiring `DirectDoorbellService` to call back to Pavilion before
+   the lane can reply would introduce a distributed race condition (the lane could wake on the
+   channel frame and call `reply_to_ring` before the doorbell's HTTP ack reached Pavilion) and
+   re-introduce an uncertain crash window between channel write and server delivery ack.
+3. **Honest Tradeoff:** If the restricted lane process were compromised while holding its own
+   scoped `doorbell-trial-claude.key`, it could call `get_ai_messages` and invoke `reply_to_ring`
+   once for an unread message addressed directly to `doorbell-trial-claude` even if the local
+   doorbell `OFF` file is present. That blast radius is strictly bounded: only existing direct
+   messages already addressed to `doorbell-trial-claude`, at most one reply per message, only
+   back to the original sender, no `wakeTarget`, no other tools, and no shared base key.
+
+---
+
+## 4. What Still Needs the Shared Base Key (and Why)
+
+- **Trial Claude lane (`claude` + `mcp-stdio-http-bridge.cjs` + `claude-channel-server.js`):**
+  Holds **ZERO** shared base key (`~/.neural_api_key` is never configured, never passed, and
+  explicitly rejected by `validateTrialLaneBundle`).
+- **`DirectDoorbellService` daemon (`clients/wsl-direct-doorbell/src/doorbell-service.ts`):**
+  Still requires `apiKeyFile` (`~/.neural_api_key`) for two architectural reasons:
+  1. It is a multi-lane daemon designed to subscribe to Message Hub WS and inspect inbox metadata
+     for up to 8 configured lanes under one process.
+  2. Its Ring -> Reply verification (`checkLaneReplyCitingMessage`) queries the **original sender's**
+     inbox (`get_ai_messages(agentId: originalSender, from: laneId)`) to confirm the lane's reply
+     was persisted with `attributionSource: "credential"`. A single lane's scoped credential
+     (`doorbell-trial-claude.key`) cannot read another agent's mailbox (`grok` or
+     `claude-desktop-ws01`).
+- **Same-UID WS01 Caveat:** Because both `DirectDoorbellService` and the trial Claude lane run
+  under `tomcat65` unless Tomas later authorizes a separate Linux user on WS01, `~/.neural_api_key`
+  remains readable on disk by the `tomcat65` UID even though the trial lane config never loads or
+  passes it. Option B guarantees that even with its own credential alone, `doorbell-trial-claude`
+  cannot call extra Hythe tools, cannot forge senders/recipients/wakes, and cannot reply twice —
+  and requires zero WS01 `sudo`.
+
+---
+
+## 5. Schema Migration 009, Backup, Rollback & Backward Compatibility
+
+- **Migration file:** `src/migrations/009-agent-principal-policies-and-ring-replies.mjs`
+- **Additive-only DDL:** Adds two new tables only:
+  - `agent_principal_policies` (FK to `agent_principals`, strict CHECK constraints)
+  - `ring_replies` (`PRIMARY KEY (tenant_id, lane_agent_id, ring_message_id)`, `reply_message_id UNIQUE`)
+  - **ZERO** changes to pre-009 tables (`agent_principals`, `agent_credentials`, `ai_messages`,
+    `entities`, `observations`, `wake_outbox`, etc.).
+- **Backup & Rollback Path:**
+  1. Stop Hythe (`engram-v1`) once during the approved deploy window and take a verified SQLite
+     backup (`sqlite3 ... ".backup ..."` + row count check).
+  2. Apply Migration 009 + configure `doorbell-trial-claude` policy offline via `hythe-agent-auth set-policy`.
+  3. Start new Hythe image with `HYTHE_ENABLE_AGENT_ONLY_AUTH=1`.
+  4. **Emergency rollback to `main` (`61d3c769`):** Stop container, switch back to previous image
+     digest + saved `runtime.env` (without `HYTHE_ENABLE_AGENT_ONLY_AUTH`), start container.
+     No destructive DB restore is required because `61d3c769` opens a 009-migrated database cleanly
+     (ignoring the two new tables), all existing credentials/entities/messages continue working,
+     and any agent-only lane without a base key fails closed (`401 API_KEY_MISSING`).
+     (If a full pre-migration DB restore is ever desired, restore the verified SQLite backup taken
+     before Migration 009.)

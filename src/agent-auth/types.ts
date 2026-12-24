@@ -2,6 +2,29 @@ export type AgentPrincipalState = 'staged' | 'enforced' | 'disabled';
 export type AgentCredentialStatus = 'active' | 'revoked';
 export type AgentAuthMode = 'observe' | 'mixed' | 'required';
 
+/** Canonical 6-tool server allowlist for a restricted read-and-reply doorbell lane (HYT-47 Option B). */
+export const DOORBELL_TRIAL_ALLOWED_TOOLS = [
+  'get_ai_messages',
+  'get_message_detail',
+  'search_entities',
+  'get_entity_detail',
+  'get_current_observation',
+  'reply_to_ring',
+] as const;
+
+export interface AgentPrincipalPolicy {
+  tenantId: string;
+  agentId: string;
+  /** Explicit per-principal opt-in allowing X-Hythe-Agent-Key without a shared base key (OFF by default). */
+  allowAgentOnlyAuth: boolean;
+  /** Explicit per-principal tool allowlist; null means default unrestricted tool surface. */
+  allowedTools: string[] | null;
+  /** Whether this principal may connect to the Message Hub WebSocket (default true). */
+  allowMessageHubWs: boolean;
+  updatedAt: string;
+  updatedBy: string;
+}
+
 export interface AgentPrincipal {
   tenantId: string;
   agentId: string;

@@ -784,6 +784,28 @@ export const UnifiedToolSchemas: Record<string, ToolDefinition> = {
       },
     },
   },
+  reply_to_ring: {
+    name: 'reply_to_ring',
+    description:
+      'Reply once to the original sender of an active direct message addressed to this authenticated agent principal. Executed in a single database transaction with a unique constraint enforcing at most one reply per ring; recipient is forced to the original sender, with no broadcast and no wakeTarget.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        messageId: {
+          type: 'string',
+          description: 'Exact ID of the incoming message addressed to this principal.',
+        },
+        body: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 10000,
+          description: 'Reply message text. At most 10000 characters (Unicode code points).',
+        },
+      },
+      required: ['messageId', 'body'],
+      additionalProperties: false,
+    },
+  },
 };
 
 export const getUnifiedToolDefinitions = (...names: (keyof typeof UnifiedToolSchemas)[]): ToolDefinition[] => {

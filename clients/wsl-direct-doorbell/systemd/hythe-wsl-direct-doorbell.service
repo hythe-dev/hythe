@@ -1,0 +1,47 @@
+# TEMPLATE ONLY — DO NOT INSTALL OR ENABLE WITHOUT TOMAS'S EXPLICIT APPROVAL.
+# User-level systemd unit (no sudo): ~/.config/systemd/user/hythe-wsl-direct-doorbell.service
+#
+# Runtime Dependencies & PrivateTmp Note (Rev 4 / F1 + F8 + N1):
+# - tmux typing delivery has been REMOVED entirely; this service NEVER connects to `/tmp/tmux-*`.
+# - What this service still needs access to:
+#   1. Outbound TCP to Hythe Message Hub WebSocket (`ws://100.122.194.64:3004`) and MCP HTTP (`http://100.122.194.64:6174`).
+#   2. Read-only access to `~/.config/hythe/wsl-direct-doorbell.json`, `~/.neural_api_key`,
+#      `~/.config/hythe/credentials/*.key`, `~/.config/hythe/doorbell-trial/*`, and Linux `/proc`
+#      for own-UID restricted-session lineage verification.
+#   3. Read/write access to `~/.local/state/hythe-wsl-direct-doorbell/` (dedupe store, `OFF` file,
+#      JSONL log, supervisor-owned `channels/*.launch.json` binding records, and owner-only `0600`
+#      Unix sockets in `channels/*.sock` for `claude-channel` lanes).
+#   4. If a `codex-queue` lane is ever enabled later: `~/.codex/app-server-control/app-server-control.sock`.
+# - Because all required sockets and binding records live under `$HOME` (NOT `/tmp`),
+#   `PrivateTmp=true` does NOT hide them.
+# - WSL user-namespace caveat: `PrivateTmp=true` in `systemd --user` requires unprivileged mount
+#   namespaces; validate the unit in an isolated test before enabling on WS01 WSL (if user mount
+#   namespaces are restricted in this WSL kernel/systemd setup, remove `PrivateTmp=true` with the
+#   documented tradeoff that the service shares `/tmp`).
+#
+# Before enabling (only after Tomas approves):
+# 1. Replace %h/projects/hythe with your exact Hythe checkout path (built via `npx tsc -p clients/wsl-direct-doorbell/tsconfig.json`).
+# 2. Replace ExecStart's node binary with your exact NVM/system Node >=20.9 path (e.g. `which node`).
+# 3. Copy config.example.json to ~/.config/hythe/wsl-direct-doorbell.json (chmod 0600) and verify secret file modes (0400/0600).
+
+[Unit]
+Description=Hythe Direct Doorbell for WS01 WSL lanes (outbound WS + native channel/queue only; no tmux typing)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/projects/hythe
+Environment=NODE_ENV=production
+Environment=HYTHE_DOORBELL_CONFIG=%h/.config/hythe/wsl-direct-doorbell.json
+ExecStart=/usr/bin/env node %h/projects/hythe/clients/wsl-direct-doorbell/dist/index.js --config %h/.config/hythe/wsl-direct-doorbell.json
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

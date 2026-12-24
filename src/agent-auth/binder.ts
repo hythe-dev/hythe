@@ -37,6 +37,7 @@ const AGENT_ID_RULES = new Map<string, BindingRule>([
   ['register_agent', { field: 'agentId', scope: 'agent:self' }],
   ['unregister_agent', { field: 'agentId', scope: 'agent:self' }],
   ['send_ai_message', { field: 'from', scope: 'message:send' }],
+  ['reply_to_ring', { field: 'agentId', scope: 'message:send' }],
 ]);
 
 // These operations do not carry an acting identity field, but when a caller
@@ -140,6 +141,19 @@ export function bindAgentInvocation(
   context: RequestContext,
   store: AgentCredentialStore,
 ): Record<string, unknown> {
+  // HYT-47 Option B: Server-enforced per-principal tool allowlist.
+  // Applies to every authenticated tool invocation (MCP, /api/tools, /ai-message)
+  // whenever the principal has an explicit policy allowlist configured.
+  const policyPrincipal = context.agentPrincipal;
+  if (policyPrincipal?.allowedTools != null && !policyPrincipal.allowedTools.includes(name)) {
+    recordAgentAuthDenial(context.agentAuthMode, 'tool_not_allowed');
+    throw new AgentAuthorizationError(
+      'AGENT_TOOL_NOT_ALLOWED',
+      `Agent principal ${policyPrincipal.agentId} is not permitted to invoke tool ${name}`,
+      403,
+    );
+  }
+
   const rule = AGENT_ID_RULES.get(name);
   if (!rule) {
     if (args != null && (typeof args !== 'object' || Array.isArray(args))) {
@@ -243,12 +257,29 @@ export function bindMessageResourceRecipient(
   context: RequestContext,
   store: AgentCredentialStore,
 ): void {
+  const allowedTools = context.agentPrincipal?.allowedTools ?? null;
   const prefix = 'engram://message/';
   if (!uri.startsWith(prefix)) {
     if (uri.startsWith('engram://snapshot/') || uri.startsWith('engram://handoff/')) {
+      if (allowedTools != null && !allowedTools.includes('resume')) {
+        recordAgentAuthDenial(context.agentAuthMode, 'tool_not_allowed');
+        throw new AgentAuthorizationError(
+          'AGENT_TOOL_NOT_ALLOWED',
+          'Agent principal is not permitted to read state snapshot or handoff resources',
+          403,
+        );
+      }
       assertAgentCredentialScope(context, 'state:read');
     }
     return;
+  }
+  if (allowedTools != null && !allowedTools.includes('get_message_detail')) {
+    recordAgentAuthDenial(context.agentAuthMode, 'tool_not_allowed');
+    throw new AgentAuthorizationError(
+      'AGENT_TOOL_NOT_ALLOWED',
+      'Agent principal is not permitted to read message resources',
+      403,
+    );
   }
   const segments = uri.slice(prefix.length).split('/');
   if (segments.length !== 3) {

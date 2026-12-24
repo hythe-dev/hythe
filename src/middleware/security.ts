@@ -46,6 +46,42 @@ import {
   buildContextFromDevHeaders,
   extractBearerToken,
 } from './auth/request-context.js';
+import type { AgentCredentialStore } from '../agent-auth/credential-store.js';
+import type { AgentAuthMode } from '../agent-auth/types.js';
+import { recordAgentAuthDenial } from '../observability/metrics.js';
+
+const AGENT_ONLY_QUERY_KEY_NAMES = new Set([
+  'agent_key',
+  'agentkey',
+  'hythe_agent_key',
+  'hythe_agent_token',
+  'agent_token',
+  'x-hythe-agent-key',
+  'x_hythe_agent_key',
+]);
+
+/**
+ * Global opt-in flag for narrow per-agent-only authentication (HYT-47 Option B).
+ * OFF BY DEFAULT: requires explicit server env `HYTHE_ENABLE_AGENT_ONLY_AUTH=1`
+ * AND explicit per-principal DB policy `agent_principal_policies.allow_agent_only_auth = 1`.
+ */
+export function isAgentOnlyAuthEnabled(): boolean {
+  return process.env.HYTHE_ENABLE_AGENT_ONLY_AUTH === '1';
+}
+
+function isAllowedAgentOnlyHttpRoute(method: string, routePath: string): boolean {
+  const m = method.toUpperCase();
+  if (m === 'POST' && routePath === '/mcp') return true;
+  if (m === 'GET' && routePath === '/agent/whoami') return true;
+  if (m === 'GET' && routePath === '/api/tools') return true;
+  if (m === 'POST' && /^\/api\/tools\/[A-Za-z0-9_]+$/.test(routePath)) return true;
+  return false;
+}
+
+export interface AuthMiddlewareOptions {
+  agentCredentialStore?: AgentCredentialStore;
+  agentAuthMode?: AgentAuthMode;
+}
 
 // ============================================================================
 // AUTH0 ADAPTER + TENANT RESOLVER (lazy-initialized)
@@ -466,6 +502,20 @@ function extractApiKey(req: Request): string | null {
  * Supports: JWT (Auth0), tenant API keys, legacy env API keys, dev headers.
  */
 export async function authMiddleware(req: Request, res: Response, next: NextFunction): Promise<void> {
+  return runAuthMiddleware(req, res, next);
+}
+
+export function createAuthMiddleware(opts?: AuthMiddlewareOptions) {
+  return (req: Request, res: Response, next: NextFunction): Promise<void> =>
+    runAuthMiddleware(req, res, next, opts);
+}
+
+async function runAuthMiddleware(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+  opts?: AuthMiddlewareOptions,
+): Promise<void> {
   const tenantReq = req as TenantRequest;
 
   // Allow public paths
@@ -536,6 +586,153 @@ export async function authMiddleware(req: Request, res: Response, next: NextFunc
 
   // === PATH 3: API Key Authentication ===
   const providedKey = extractApiKey(req);
+
+  // === PATH 3B: Narrow per-agent-only authentication (HYT-47 Option B, OFF BY DEFAULT) ===
+  // Strictly requires:
+  // 1. Server-level opt-in `HYTHE_ENABLE_AGENT_ONLY_AUTH=1`
+  // 2. NO base credential presented (neither API key nor Authorization header — an invalid JWT/API key NEVER falls back!)
+  // 3. Valid `X-Hythe-Agent-Key` header (never URL query)
+  // 4. Explicit server-controlled per-principal DB policy `allow_agent_only_auth = 1`
+  // 5. Narrow allowed HTTP route (`/mcp`, `/agent/whoami`, `/api/tools`, `/api/tools/:toolName`)
+  if (!providedKey && !req.headers['authorization'] && isAgentOnlyAuthEnabled() && opts?.agentCredentialStore) {
+    if (Object.keys(req.query).some((key) => AGENT_ONLY_QUERY_KEY_NAMES.has(key.toLowerCase()))) {
+      res.status(400).json({
+        error: 'Bad Request',
+        message: 'Agent credentials are accepted only in the X-Hythe-Agent-Key header',
+        code: 'AGENT_CREDENTIAL_IN_URL',
+      });
+      return;
+    }
+
+    const rawAgentKey = req.headers['x-hythe-agent-key'];
+    const rawAgentId = req.headers['x-hythe-agent-id'];
+    if (rawAgentKey != null) {
+      if (
+        Array.isArray(rawAgentKey)
+        || typeof rawAgentKey !== 'string'
+        || rawAgentKey.length === 0
+        || (rawAgentId != null && (Array.isArray(rawAgentId) || typeof rawAgentId !== 'string' || rawAgentId.length === 0))
+      ) {
+        res.status(400).json({
+          error: 'Bad Request',
+          message: 'Malformed agent identity header',
+          code: 'AGENT_IDENTITY_HEADER_MALFORMED',
+        });
+        return;
+      }
+
+      const mode: AgentAuthMode = opts.agentAuthMode ?? 'observe';
+      const validation = opts.agentCredentialStore.validateCredential({
+        token: rawAgentKey,
+        updateLastUsed: false,
+      });
+      if (!validation.valid) {
+        try {
+          await rateLimiterState.preAuth.consume(clientId);
+        } catch {
+          recordAuthFailure('rate_limited');
+          recordRateLimitExceeded('preauth');
+          res.status(429).json({
+            error: 'Too Many Requests',
+            message: 'Too many authentication attempts',
+            code: 'AUTH_RATE_LIMITED',
+          });
+          return;
+        }
+        recordAuthFailure('invalid_key');
+        recordAgentAuthDenial(mode, 'invalid_credential');
+        res.status(401).json({
+          error: 'Unauthorized',
+          message: 'Agent credential validation failed',
+          code: 'AGENT_CREDENTIAL_INVALID',
+        });
+        return;
+      }
+
+      const policy = opts.agentCredentialStore.getPrincipalPolicy(
+        validation.principal.tenantId,
+        validation.principal.agentId,
+      );
+      if (policy?.allowAgentOnlyAuth !== true) {
+        // Principal is NOT opted in to agent-only auth -> fail closed identically to missing base API key!
+        try {
+          await rateLimiterState.preAuth.consume(clientId);
+        } catch {
+          recordAuthFailure('rate_limited');
+          recordRateLimitExceeded('preauth');
+          res.status(429).json({
+            error: 'Too Many Requests',
+            message: 'Too many authentication attempts',
+            code: 'AUTH_RATE_LIMITED',
+          });
+          return;
+        }
+        recordAuthFailure('missing_key');
+        recordAgentAuthDenial(mode, 'agent_only_not_permitted');
+        res.status(401).json({
+          error: 'Unauthorized',
+          message: 'API key required. Provide via X-API-Key header or api_key query parameter.',
+          code: 'API_KEY_MISSING',
+        });
+        return;
+      }
+
+      if (rawAgentId != null && rawAgentId !== validation.principal.agentId) {
+        res.status(403).json({
+          error: 'Forbidden',
+          message: 'Asserted agent identity does not match the authenticated principal',
+          code: 'AGENT_IDENTITY_MISMATCH',
+        });
+        return;
+      }
+
+      if (!isAllowedAgentOnlyHttpRoute(req.method, req.path)) {
+        recordAgentAuthDenial(mode, 'agent_only_route_forbidden');
+        res.status(403).json({
+          error: 'Forbidden',
+          message: 'Route is not permitted under narrow agent-only authentication',
+          code: 'AGENT_ONLY_ROUTE_FORBIDDEN',
+        });
+        return;
+      }
+
+      opts.agentCredentialStore.markCredentialUsed(validation.credential.credentialId);
+
+      if (MULTI_TENANT_ENABLED) {
+        try {
+          const tenantInfo = getTenantManager().getTenant(validation.principal.tenantId);
+          if (tenantInfo) tenantReq.tenant = tenantInfo;
+        } catch {
+          // ignore
+        }
+      }
+
+      tenantReq.requestContext = {
+        tenantId: validation.principal.tenantId,
+        userId: null,
+        authType: 'agent_key',
+        apiKeyId: null,
+        idpSub: null,
+        roles: [],
+        scopes: [...validation.credential.scopes],
+        mfaLevel: null,
+        timezoneHint: null,
+        agentPrincipal: {
+          agentId: validation.principal.agentId,
+          credentialId: validation.credential.credentialId,
+          scopes: [...validation.credential.scopes],
+          enforcementState: validation.principal.enforcementState,
+          allowAgentOnlyAuth: true,
+          allowedTools: policy.allowedTools ? [...policy.allowedTools] : null,
+          allowMessageHubWs: policy.allowMessageHubWs,
+        },
+        agentCredentialPresented: true,
+        agentAuthMode: mode,
+      };
+      recordAuthSuccess();
+      return next();
+    }
+  }
 
   if (!providedKey) {
     // Rate limit missing key attempts
