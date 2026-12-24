@@ -1,14 +1,16 @@
 #!/usr/bin/env node
 /**
  * Dedicated Claude Code MCP Channel Server (`hythe-doorbell-channel`) for the
- * restricted trial lane (`doorbell-trial-claude`) — Rev 4 (N1–N5 hardened).
+ * restricted trial lane (`doorbell-trial-claude`) — Rev 5 (N1–N5 + R2 + R3 hardened).
  *
  * Security & Lifecycle Guarantees:
- * - N1 (Per-launch restricted-session lineage + mutual HMAC):
- *   - Reads the supervisor-owned mode-0600 `bindingRecordFile`, verifies the local trial
- *     bundle hash, verifies via Linux `/proc` that THIS process is an OS descendant of
- *     `bindingRecord.sessionPid` (with matching kernel `sessionStartTimeTicks`), and
- *     verifies `/proc/<sessionPid>/cmdline` carries all restricted flags and zero bypass/hook/plugin flags.
+ * - N1 + R2 (Per-launch restricted-session lineage + bounded fail-closed startup barrier):
+ *   - Waits in a bounded fail-closed loop (`bindingWaitTimeoutMs`, default 5000 ms) for the
+ *     supervisor-owned mode-0600 `bindingRecordFile` matching THIS launch's `expectedLaunchId`
+ *     (`HYTHE_LAUNCH_ID`) AND THIS process's real OS parent lineage (`/proc/self/stat` ->
+ *     `sessionPid` with matching `sessionStartTimeTicks`). Never accepts an unrelated old record.
+ *   - Independently verifies `/proc/<sessionPid>/cmdline` (restricted flags, zero bypass/hook/plugin
+ *     flags) and resolved `/proc/<sessionPid>/exe` (fail closed if unreadable — R4).
  *   - Authenticates EVERY HTTP request AND signs EVERY HTTP response via mutual HMAC-SHA256
  *     over a fresh caller nonce and raw body bytes using the ephemeral per-launch `sessionSecret`.
  * - N2 (Strict MCP lifecycle + EOF/error revocation + backpressure):
@@ -18,16 +20,18 @@
  *     or stdout `close`/`error`.
  *   - Handles stdout write errors and backpressure (`write() === false`) with a bounded drain
  *     timeout, returning 502/504 (`uncertain: true`) so the doorbell marks `unclear` and never resends.
- * - N3 (Instance-safe Unix socket ownership):
- *   - Refuses to start if a live server already listens on `socketPath` (conservative connect probe).
- *   - Unlinks a stale socket ONLY after `ECONNREFUSED` and owner-UID verification.
+ * - N3 + R3 (Serialized, instance-safe Unix socket recovery & ownership):
+ *   - Serializes stale-socket liveness probing, stale unlink, and atomic `bind` -> `chmod 0600`
+ *     -> `linkSync` publication under an exclusive mode-0600 lock file (`O_CREAT|O_EXCL`) in the
+ *     `0700` socket directory so concurrent stale starts can NEVER unlink another instance's
+ *     newly live socket.
  *   - Tracks `(dev, ino)` of its own created socket; `stop()` unlinks ONLY if `(dev, ino)` matches.
  * - N4 (Server-constructed canonical fixed ring line):
- *   - Builds the notification text strictly from validated `messageId`/`sender` plus immutable
+ *   - Builds notification text strictly from validated `messageId`/`sender` plus immutable
  *     server-side `READ_AND_REPLY_ONLY_LIMITS`; rejects any caller-supplied trailing text (`400`).
  * - N5 (Malformed payload resilience):
- *   - Validates non-null plain object shapes for all HTTP and MCP JSON inputs (`null`, arrays,
- *     scalars, invalid types, malformed JSON) and returns bounded errors without crashing.
+ *   - Validates non-null plain object shapes and field types for all HTTP and MCP JSON inputs
+ *     and returns bounded errors without crashing.
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -41,6 +45,7 @@ import {
   computeChannelResponseHmac,
   isPlainObject,
   readLaunchBindingRecord,
+  readProcInfo,
   timingSafeHexEqual,
   verifyProcessLineage,
   verifyRestrictedSessionProcess,
@@ -53,19 +58,30 @@ import type { TrialBundlePaths } from './types.js';
 const SAFE_TOKEN_RE = /^[A-Za-z0-9_.:-]+$/;
 const SAFE_NONCE_RE = /^[A-Za-z0-9_-]{16,128}$/;
 
-export type McpLifecycleState = 'uninitialized' | 'initializing' | 'ready' | 'closed';
+export type McpLifecycleState =
+  | 'uninitialized'
+  | 'initializing_pending_write'
+  | 'initializing'
+  | 'ready'
+  | 'closed';
 
 export interface ClaudeChannelServerOptions {
   agentId: string;
   socketPath: string;
   bindingRecordFile: string;
   trialBundle: TrialBundlePaths;
+  /** Expected launchId passed by `TrialLaneLauncher` via `HYTHE_LAUNCH_ID` (blocks stale records — R2). */
+  expectedLaunchId?: string;
+  /** Bounded wait in ms for matching launch binding record to appear on disk (default: 5000 — R2). */
+  bindingWaitTimeoutMs?: number;
   input?: Readable;
   output?: Writable;
   /** Optional busy-state provider (for isolated tests simulating backpressure/busy). */
   isBusy?: () => boolean;
   /** Bounded timeout in ms when waiting for stdout backpressure drain (default: 2000). */
   writeTimeoutMs?: number;
+  /** Optional test hook invoked immediately after stale liveness probe inside the lock (for R3 concurrency tests). */
+  afterLivenessProbeHook?: () => Promise<void> | void;
 }
 
 export interface ChannelStatusPayload {
@@ -105,18 +121,19 @@ export function isValidFixedRingLine(
 }
 
 /**
- * Conservative Unix socket liveness probe (N3):
+ * Conservative Unix socket liveness probe (N3 + D4):
  * - Returns `'live'` if a server accepts a connection on `socketPath`.
- * - Returns `'stale'` ONLY on `ECONNREFUSED` or `ENOENT`.
+ * - Returns `'stale'` ONLY on `ECONNREFUSED`.
+ * - Returns `'missing'` on `ENOENT` (distinct from stale — skip unlink).
  * - Returns `'error'` on any unexpected error or timeout (caller MUST fail closed).
  */
 async function probeUnixSocketLiveness(
   socketPath: string,
   timeoutMs: number = 400,
-): Promise<'live' | 'stale' | 'error'> {
+): Promise<'live' | 'stale' | 'missing' | 'error'> {
   return new Promise((resolve) => {
     let settled = false;
-    const done = (result: 'live' | 'stale' | 'error') => {
+    const done = (result: 'live' | 'stale' | 'missing' | 'error') => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -134,8 +151,10 @@ async function probeUnixSocketLiveness(
 
     sock.once('connect', () => done('live'));
     sock.once('error', (err: NodeJS.ErrnoException) => {
-      if (err.code === 'ECONNREFUSED' || err.code === 'ENOENT') {
+      if (err.code === 'ECONNREFUSED') {
         done('stale');
+      } else if (err.code === 'ENOENT') {
+        done('missing');
       } else {
         done('error');
       }
@@ -143,16 +162,107 @@ async function probeUnixSocketLiveness(
   });
 }
 
+/**
+ * Exclusive per-socket publication lock (`O_CREAT | O_EXCL` mode `0600` in the `0700` dir)
+ * that serializes stale-socket liveness probing, stale unlink, and atomic `linkSync`
+ * publication so two concurrent starters can NEVER race and unlink a newly live socket (R3).
+ */
+async function withExclusiveSocketPublishLock<T>(
+  lockPath: string,
+  fn: () => Promise<T>,
+  timeoutMs: number = 4_000,
+): Promise<T> {
+  const selfProc = readProcInfo(process.pid);
+  const lockPayload = JSON.stringify({
+    pid: process.pid,
+    startTimeTicks: selfProc?.startTimeTicks ?? '',
+    createdAt: Date.now(),
+  });
+
+  const deadline = Date.now() + timeoutMs;
+  let ownedLockInode: { dev: number; ino: number } | null = null;
+
+  while (Date.now() < deadline) {
+    try {
+      const fd = fs.openSync(
+        lockPath,
+        fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
+        0o600,
+      );
+      try {
+        fs.writeFileSync(fd, lockPayload + '\n', 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      const st = fs.lstatSync(lockPath);
+      ownedLockInode = { dev: st.dev, ino: st.ino };
+      break;
+    } catch (err) {
+      const e = err as NodeJS.ErrnoException;
+      if (e.code !== 'EEXIST') throw err;
+
+      // Check if existing lock belongs to a dead/reused process; never steal a live lock!
+      try {
+        const st = fs.lstatSync(lockPath);
+        if (st.isFile() && !st.isSymbolicLink()) {
+          const raw = fs.readFileSync(lockPath, 'utf8');
+          const parsed = JSON.parse(raw) as { pid?: number; startTimeTicks?: string };
+          if (typeof parsed.pid === 'number' && parsed.pid > 0) {
+            const holder = readProcInfo(parsed.pid);
+            const holderDead =
+              !holder ||
+              (parsed.startTimeTicks && holder.startTimeTicks !== parsed.startTimeTicks);
+            if (holderDead) {
+              const recheck = fs.lstatSync(lockPath);
+              if (recheck.dev === st.dev && recheck.ino === st.ino) {
+                try {
+                  fs.unlinkSync(lockPath);
+                } catch {
+                  // another waiter cleaned it
+                }
+                continue;
+              }
+            }
+          }
+        }
+      } catch {
+        // transient read/parse while lock holder is writing — retry shortly
+      }
+
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  }
+
+  if (!ownedLockInode) {
+    throw new Error(`Timed out acquiring exclusive socket publish lock: ${lockPath}`);
+  }
+
+  try {
+    return await fn();
+  } finally {
+    try {
+      const st = fs.lstatSync(lockPath);
+      if (st.dev === ownedLockInode.dev && st.ino === ownedLockInode.ino) {
+        fs.unlinkSync(lockPath);
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
 export class ClaudeChannelMcpServer {
   private readonly opts: ClaudeChannelServerOptions;
   private readonly input: Readable;
   private readonly output: Writable;
   private readonly writeTimeoutMs: number;
+  private readonly bindingWaitTimeoutMs: number;
   private bindingRecord: LaunchBindingRecord | null = null;
   private trialBundleHash = '';
   private mcpState: McpLifecycleState = 'uninitialized';
   private httpServer: http.Server | null = null;
   private ownedSocketInode: { dev: number; ino: number } | null = null;
+  private readonly activeWriteAbortCallbacks = new Set<() => void>();
   private stdinBuffer = '';
   private started = false;
   private stopping = false;
@@ -174,6 +284,7 @@ export class ClaudeChannelMcpServer {
     this.input = opts.input ?? process.stdin;
     this.output = opts.output ?? process.stdout;
     this.writeTimeoutMs = opts.writeTimeoutMs ?? 2_000;
+    this.bindingWaitTimeoutMs = opts.bindingWaitTimeoutMs ?? 5_000;
   }
 
   public getBundleHash(): string {
@@ -188,6 +299,61 @@ export class ClaudeChannelMcpServer {
     return this.mcpState === 'ready';
   }
 
+  /**
+   * R2 bounded fail-closed wait for THIS launch's binding record.
+   * Rejects unrelated/older records via BOTH `expectedLaunchId` (when set) AND real OS
+   * parent-process lineage (`verifyProcessLineage` + `verifyRestrictedSessionProcess`).
+   */
+  private async waitForMatchingLaunchBindingRecord(): Promise<LaunchBindingRecord> {
+    const expectedLaunchId = this.opts.expectedLaunchId;
+    const deadline = Date.now() + Math.max(0, this.bindingWaitTimeoutMs);
+    let lastReason = 'launch_binding_record_missing';
+
+    while (true) {
+      const recRes = readLaunchBindingRecord(this.opts.bindingRecordFile);
+      if (!recRes.ok) {
+        lastReason = `${recRes.reason} (${recRes.detail})`;
+      } else {
+        const record = recRes.record;
+        if (expectedLaunchId && record.launchId !== expectedLaunchId) {
+          // Unrelated older record still on disk — NEVER accept it; keep waiting for our launchId!
+          lastReason = `stale_or_unrelated_launch_id (expected ${expectedLaunchId})`;
+        } else if (
+          record.agentId !== this.opts.agentId ||
+          record.trialBundleHash !== this.trialBundleHash ||
+          path.resolve(record.socketPath) !== this.opts.socketPath
+        ) {
+          lastReason = 'launch_binding_record_agent_bundle_or_socket_mismatch';
+        } else {
+          const lineage = verifyProcessLineage(
+            process.pid,
+            record.sessionPid,
+            record.sessionStartTimeTicks,
+          );
+          if (!lineage.ok) {
+            lastReason = `parent lineage verification failed (${lineage.reason})`;
+          } else {
+            const procCheck = verifyRestrictedSessionProcess(record);
+            if (!procCheck.ok) {
+              // Restricted session check failed against our own live parent -> fail immediately (not transient).
+              throw new Error(
+                `Refusing to start ${TRIAL_CHANNEL_SERVER_NAME}: restricted session check failed (${procCheck.reason}: ${procCheck.detail})`,
+              );
+            }
+            return record;
+          }
+        }
+      }
+
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `Refusing to start ${TRIAL_CHANNEL_SERVER_NAME}: ${lastReason}`,
+        );
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  }
+
   public async start(): Promise<void> {
     if (this.started) return;
 
@@ -200,125 +366,111 @@ export class ClaudeChannelMcpServer {
     }
     this.trialBundleHash = bundleCheck.bundleHash;
 
-    // 2. Read supervisor-owned per-launch binding record and verify OS process lineage (N1).
-    const recRes = readLaunchBindingRecord(this.opts.bindingRecordFile);
-    if (!recRes.ok) {
-      throw new Error(
-        `Refusing to start ${TRIAL_CHANNEL_SERVER_NAME}: ${recRes.reason} (${recRes.detail})`,
-      );
-    }
-    const record = recRes.record;
-    if (
-      record.agentId !== this.opts.agentId ||
-      record.trialBundleHash !== this.trialBundleHash ||
-      path.resolve(record.socketPath) !== this.opts.socketPath
-    ) {
-      throw new Error(
-        `Refusing to start ${TRIAL_CHANNEL_SERVER_NAME}: launch binding record does not match agentId/bundleHash/socketPath`,
-      );
-    }
+    // 2. Bounded fail-closed wait for THIS launch's binding record & OS parent lineage (N1 + R2).
+    this.bindingRecord = await this.waitForMatchingLaunchBindingRecord();
 
-    // Verify THIS channel process is an actual OS descendant of the restricted session PID.
-    const lineage = verifyProcessLineage(
-      process.pid,
-      record.sessionPid,
-      record.sessionStartTimeTicks,
-    );
-    if (!lineage.ok) {
-      throw new Error(
-        `Refusing to start ${TRIAL_CHANNEL_SERVER_NAME}: parent lineage verification failed (${lineage.reason})`,
-      );
-    }
-
-    // Independently verify the parent session's live `/proc/<sessionPid>/cmdline` carries restricted flags.
-    const procCheck = verifyRestrictedSessionProcess(record);
-    if (!procCheck.ok) {
-      throw new Error(
-        `Refusing to start ${TRIAL_CHANNEL_SERVER_NAME}: restricted session check failed (${procCheck.reason}: ${procCheck.detail})`,
-      );
-    }
-    this.bindingRecord = record;
-
-    // 3. Prepare owner-only (0700) parent directory and conservatively guard existing socket (N3).
+    // 3. Prepare owner-only (0700) parent directory and serialize stale recovery + publication (N3 + R3).
     const sockDir = path.dirname(this.opts.socketPath);
     fs.mkdirSync(sockDir, { recursive: true, mode: 0o700 });
     fs.chmodSync(sockDir, 0o700);
+    const lockPath = path.join(sockDir, `.${path.basename(this.opts.socketPath)}.lock`);
 
-    if (fs.existsSync(this.opts.socketPath)) {
-      const st = fs.lstatSync(this.opts.socketPath);
-      if (!st.isSocket()) {
-        throw new Error(
-          `Channel socket path exists and is not a Unix socket: ${this.opts.socketPath}`,
-        );
-      }
-      if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
-        throw new Error(`Channel socket path is owned by another UID: ${this.opts.socketPath}`);
-      }
-      const liveness = await probeUnixSocketLiveness(this.opts.socketPath);
-      if (liveness === 'live') {
-        throw new Error(
-          `Refusing to replace live channel socket at ${this.opts.socketPath}`,
-        );
-      }
-      if (liveness === 'error') {
-        throw new Error(
-          `Refusing to unlink existing socket with indeterminate liveness at ${this.opts.socketPath}`,
-        );
-      }
-      // Confirmed stale (ECONNREFUSED) and owned by current UID -> safe to remove.
-      try {
-        fs.unlinkSync(this.opts.socketPath);
-      } catch (err) {
-        const e = err as NodeJS.ErrnoException;
-        if (e.code !== 'ENOENT') throw err;
-      }
-    }
-
-    this.httpServer = http.createServer((req, res) => {
-      try {
-        this.handleSocketRequest(req, res);
-      } catch {
-        if (!res.headersSent) {
-          res.writeHead(500, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'internal_error' }));
+    await withExclusiveSocketPublishLock(lockPath, async () => {
+      if (fs.existsSync(this.opts.socketPath)) {
+        const probedStat = fs.lstatSync(this.opts.socketPath);
+        if (!probedStat.isSocket()) {
+          throw new Error(
+            `Channel socket path exists and is not a Unix socket: ${this.opts.socketPath}`,
+          );
+        }
+        if (typeof process.getuid === 'function' && probedStat.uid !== process.getuid()) {
+          throw new Error(`Channel socket path is owned by another UID: ${this.opts.socketPath}`);
+        }
+        const liveness = await probeUnixSocketLiveness(this.opts.socketPath);
+        if (this.opts.afterLivenessProbeHook) {
+          await this.opts.afterLivenessProbeHook();
+        }
+        if (liveness === 'live') {
+          throw new Error(`Refusing to replace live channel socket at ${this.opts.socketPath}`);
+        }
+        if (liveness === 'error') {
+          throw new Error(
+            `Refusing to unlink existing socket with indeterminate liveness at ${this.opts.socketPath}`,
+          );
+        }
+        // D4: Skip unlink on `missing` (ENOENT). On `stale` (ECONNREFUSED), verify the pathname
+        // STILL refers to the exact `(dev, ino)` probed before unlinking; abandon if it changed!
+        if (liveness === 'stale') {
+          let recheck: fs.Stats | null = null;
+          try {
+            recheck = fs.lstatSync(this.opts.socketPath);
+          } catch (err) {
+            const e = err as NodeJS.ErrnoException;
+            if (e.code !== 'ENOENT') throw err;
+          }
+          if (recheck) {
+            if (
+              !recheck.isSocket() ||
+              recheck.dev !== probedStat.dev ||
+              recheck.ino !== probedStat.ino
+            ) {
+              throw new Error(
+                `Refusing stale recovery: socket identity changed during probe at ${this.opts.socketPath}`,
+              );
+            }
+            try {
+              fs.unlinkSync(this.opts.socketPath);
+            } catch (err) {
+              const e = err as NodeJS.ErrnoException;
+              if (e.code !== 'ENOENT') throw err;
+            }
+          }
         }
       }
-    });
 
-    // Bind to a short unique temp socket in the 0700 directory, chmod 0600 BEFORE publication,
-    // and publish atomically via `linkSync` (`EEXIST`-safe, never overwrites a live socket,
-    // and prevents libuv's `uv_pipe_close` from unlinking a replacement socket on old-instance stop).
-    const bindTempPath = path.join(
-      sockDir,
-      `.${crypto.randomBytes(4).toString('hex')}.s`,
-    );
-
-    await new Promise<void>((resolve, reject) => {
-      const srv = this.httpServer!;
-      srv.once('error', reject);
-      srv.listen(bindTempPath, () => {
-        srv.removeListener('error', reject);
-        resolve();
+      this.httpServer = http.createServer((req, res) => {
+        try {
+          this.handleSocketRequest(req, res);
+        } catch {
+          if (!res.headersSent) {
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'internal_error' }));
+          }
+        }
       });
-    });
 
-    try {
-      fs.chmodSync(bindTempPath, 0o600);
-      fs.linkSync(bindTempPath, this.opts.socketPath);
-      fs.unlinkSync(bindTempPath);
-    } catch (err) {
-      await new Promise<void>((resolve) => this.httpServer?.close(() => resolve()));
-      this.httpServer = null;
+      // Bind to a short unique temp socket in the 0700 directory, chmod 0600 BEFORE publication,
+      // and publish atomically via `linkSync` (`EEXIST`-safe, prevents libuv `uv_pipe_close` from
+      // unlinking a replacement socket on old-instance stop).
+      const bindTempPath = path.join(sockDir, `.${crypto.randomBytes(4).toString('hex')}.s`);
+
+      await new Promise<void>((resolve, reject) => {
+        const srv = this.httpServer!;
+        srv.once('error', reject);
+        srv.listen(bindTempPath, () => {
+          srv.removeListener('error', reject);
+          resolve();
+        });
+      });
+
       try {
-        if (fs.existsSync(bindTempPath)) fs.unlinkSync(bindTempPath);
-      } catch {
-        // ignore
+        fs.chmodSync(bindTempPath, 0o600);
+        fs.linkSync(bindTempPath, this.opts.socketPath);
+        fs.unlinkSync(bindTempPath);
+      } catch (err) {
+        await new Promise<void>((resolve) => this.httpServer?.close(() => resolve()));
+        this.httpServer = null;
+        try {
+          if (fs.existsSync(bindTempPath)) fs.unlinkSync(bindTempPath);
+        } catch {
+          // ignore
+        }
+        throw err;
       }
-      throw err;
-    }
 
-    const createdStat = fs.lstatSync(this.opts.socketPath);
-    this.ownedSocketInode = { dev: createdStat.dev, ino: createdStat.ino };
+      const createdStat = fs.lstatSync(this.opts.socketPath);
+      this.ownedSocketInode = { dev: createdStat.dev, ino: createdStat.ino };
+    });
 
     // 4. Bind MCP stdio transport + EOF/close/error revocation handlers (N2).
     this.input.setEncoding('utf8');
@@ -338,6 +490,11 @@ export class ClaudeChannelMcpServer {
 
   private readonly onTransportClosed = (): void => {
     this.mcpState = 'closed';
+    // D3: Invalidate any in-flight MCP output writes immediately so they NEVER report delivered=true!
+    for (const abortFn of Array.from(this.activeWriteAbortCallbacks)) {
+      abortFn();
+    }
+    this.activeWriteAbortCallbacks.clear();
     if (!this.stopping) {
       void this.stop();
     }
@@ -348,6 +505,10 @@ export class ClaudeChannelMcpServer {
     this.stopping = true;
     this.started = false;
     this.mcpState = 'closed';
+    for (const abortFn of Array.from(this.activeWriteAbortCallbacks)) {
+      abortFn();
+    }
+    this.activeWriteAbortCallbacks.clear();
 
     this.input.removeListener('data', this.onInputData);
     this.input.removeListener('end', this.onTransportClosed);
@@ -359,9 +520,6 @@ export class ClaudeChannelMcpServer {
     if (this.httpServer) {
       const srv = this.httpServer;
       this.httpServer = null;
-      // N3: Because `httpServer` bound to an unlinked temp name before atomic `linkSync` to
-      // `socketPath`, libuv's `uv_pipe_close` never unlinks `socketPath`; ONLY our inode-checked
-      // unlink below can remove it.
       await new Promise<void>((resolve) => srv.close(() => resolve()));
     }
 
@@ -382,11 +540,12 @@ export class ClaudeChannelMcpServer {
   }
 
   /**
-   * Bounded, backpressure-aware MCP stdout writer (N2).
-   * Resolves `{ ok: true }` when flushed or `{ ok: false, reason }` on error/close/timeout.
+   * Bounded, backpressure-aware MCP stdout writer (N2 + D3).
+   * Invalidates immediately if MCP stdin/stdout closes mid-write so an in-flight ring
+   * NEVER reports `delivered: true` after transport closure.
    */
   private writeMcpFrame(msg: Record<string, unknown>): Promise<{ ok: boolean; reason?: string }> {
-    if (this.output.destroyed || !this.output.writable) {
+    if (this.mcpState === 'closed' || this.output.destroyed || !this.output.writable) {
       this.mcpState = 'closed';
       return Promise.resolve({ ok: false, reason: 'mcp_output_closed' });
     }
@@ -398,8 +557,13 @@ export class ClaudeChannelMcpServer {
       let needsDrain = false;
       let drained = false;
 
+      const onTransportAbort = () => {
+        finish({ ok: false, reason: 'mcp_transport_closed_during_write' });
+      };
+
       const cleanup = () => {
         clearTimeout(timer);
+        this.activeWriteAbortCallbacks.delete(onTransportAbort);
         this.output.removeListener('drain', onDrain);
         this.output.removeListener('error', onErr);
         this.output.removeListener('close', onClose);
@@ -413,6 +577,10 @@ export class ClaudeChannelMcpServer {
       };
 
       const checkComplete = () => {
+        if (this.mcpState === 'closed') {
+          finish({ ok: false, reason: 'mcp_transport_closed_during_write' });
+          return;
+        }
         if (writeCbDone && (!needsDrain || drained)) {
           finish({ ok: true });
         }
@@ -436,6 +604,7 @@ export class ClaudeChannelMcpServer {
       }, this.writeTimeoutMs);
       timer.unref?.();
 
+      this.activeWriteAbortCallbacks.add(onTransportAbort);
       this.output.once('error', onErr);
       this.output.once('close', onClose);
 
@@ -463,7 +632,6 @@ export class ClaudeChannelMcpServer {
   private onStdioData(chunk: string): void {
     if (this.mcpState === 'closed') return;
     this.stdinBuffer += chunk;
-    // Bound line buffer against malformed unbounded lines without newlines (N5).
     if (this.stdinBuffer.length > 65_536) {
       this.stdinBuffer = '';
       return;
@@ -490,7 +658,6 @@ export class ClaudeChannelMcpServer {
       return;
     }
 
-    // N5: Strictly reject null, arrays (batch), and scalars without throwing.
     if (!isPlainObject(parsed)) {
       void this.writeMcpFrame({
         jsonrpc: '2.0',
@@ -501,8 +668,7 @@ export class ClaudeChannelMcpServer {
     }
 
     const rawId = parsed.id;
-    const validId =
-      typeof rawId === 'string' || typeof rawId === 'number' ? rawId : undefined;
+    const validId = typeof rawId === 'string' || typeof rawId === 'number' ? rawId : undefined;
     const method = parsed.method;
 
     if (parsed.jsonrpc !== '2.0' || typeof method !== 'string' || !method) {
@@ -528,11 +694,8 @@ export class ClaudeChannelMcpServer {
     }
     const params = (parsed.params ?? {}) as Record<string, unknown>;
 
-    // N2: Strict MCP lifecycle state machine
     if (method === 'initialize') {
-      if (validId === undefined) {
-        return;
-      }
+      if (validId === undefined) return;
       if (this.mcpState !== 'uninitialized') {
         void this.writeMcpFrame({
           jsonrpc: '2.0',
@@ -543,15 +706,14 @@ export class ClaudeChannelMcpServer {
       }
       const protocolVersion =
         typeof params.protocolVersion === 'string' ? params.protocolVersion : '2025-03-26';
-      // Stay in `initializing` until client sends `notifications/initialized`!
-      this.mcpState = 'initializing';
+      // D3: Do NOT mark `initializing` until the initialize response write actually succeeds!
+      this.mcpState = 'initializing_pending_write';
       void this.writeMcpFrame({
         jsonrpc: '2.0',
         id: validId,
         result: {
           protocolVersion,
           capabilities: {
-            // ONLY one-way push channel capability — explicitly NO `claude/channel/permission`.
             experimental: {
               'claude/channel': {},
             },
@@ -563,12 +725,35 @@ export class ClaudeChannelMcpServer {
           instructions:
             'Receives fixed [HYTHE RING] notifications for doorbell-trial-claude. On each ring, call mcp__hythe__get_message_detail for the exact messageId and reply on Hythe citing that messageId.',
         },
+      }).then((writeRes) => {
+        if (!writeRes.ok || this.mcpState !== 'initializing_pending_write') {
+          this.mcpState = 'closed';
+          if (!this.stopping) {
+            void this.stop();
+          }
+          return;
+        }
+        this.mcpState = 'initializing';
       });
       return;
     }
 
     if (method === 'notifications/initialized') {
-      // ONLY transition to `ready` if `initialize` already succeeded!
+      // D3: Per MCP/JSON-RPC 2.0 spec, notifications MUST NOT carry an `id` field!
+      if ('id' in parsed && parsed.id !== undefined) {
+        if (validId !== undefined) {
+          void this.writeMcpFrame({
+            jsonrpc: '2.0',
+            id: validId,
+            error: {
+              code: -32600,
+              message: 'Invalid notification: notifications/initialized must not include an id',
+            },
+          });
+        }
+        return;
+      }
+      // ONLY transition to `ready` AFTER `initialize` response write completed cleanly!
       if (this.mcpState === 'initializing') {
         this.mcpState = 'ready';
       }
@@ -589,7 +774,6 @@ export class ClaudeChannelMcpServer {
         });
         return;
       }
-      // Zero tools exposed — strictly push-only channel, never a tool or permission bridge.
       void this.writeMcpFrame({ jsonrpc: '2.0', id: validId, result: { tools: [] } });
       return;
     }
@@ -725,7 +909,6 @@ export class ClaudeChannelMcpServer {
       return;
     }
 
-    // N5: Strictly require a non-null plain JSON object (rejects null, arrays, scalars).
     if (!isPlainObject(parsed)) {
       this.sendSignedJson(res, 400, nonce, { error: 'invalid_json_object' });
       return;
@@ -762,8 +945,6 @@ export class ClaudeChannelMcpServer {
       return;
     }
 
-    // N4: Build the canonical fixed ring line server-side; if caller passed `line`, it MUST
-    // match byte-for-byte with ZERO arbitrary trailing text allowed!
     const canonicalLine = buildCanonicalChannelRingLine(messageId, sender);
     if (parsed.line !== undefined) {
       if (typeof parsed.line !== 'string' || parsed.line !== canonicalLine) {
@@ -772,7 +953,6 @@ export class ClaudeChannelMcpServer {
       }
     }
 
-    // N2: Only deliver when MCP lifecycle state is strictly `ready`.
     if (this.mcpState !== 'ready') {
       this.sendSignedJson(res, 503, nonce, {
         error: 'mcp_session_not_ready',
@@ -785,7 +965,6 @@ export class ClaudeChannelMcpServer {
       return;
     }
 
-    // N2: Write notification conservatively with backpressure/error tracking.
     const writeRes = await this.writeMcpFrame({
       jsonrpc: '2.0',
       method: 'notifications/claude/channel',
@@ -800,10 +979,10 @@ export class ClaudeChannelMcpServer {
       },
     });
 
-    if (!writeRes.ok) {
+    if (!writeRes.ok || this.getMcpState() !== 'ready') {
       const code = writeRes.reason === 'mcp_output_backpressure_timeout' ? 504 : 502;
       this.sendSignedJson(res, code, nonce, {
-        error: writeRes.reason ?? 'mcp_output_write_failed',
+        error: writeRes.reason ?? 'mcp_transport_closed_during_write',
         uncertain: true,
       });
       if (this.getMcpState() === 'closed' && !this.stopping) {
@@ -816,6 +995,7 @@ export class ClaudeChannelMcpServer {
       delivered: true,
       protocol: 'claude/channel',
       launchId: record.launchId,
+      channelPid: process.pid,
     });
   }
 }
@@ -847,6 +1027,13 @@ async function runCli(): Promise<void> {
     'HYTHE_CHANNEL_LAUNCH_SCRIPT_FILE',
   );
 
+  const expectedLaunchId = process.env.HYTHE_LAUNCH_ID || undefined;
+  const bindingWaitRaw = process.env.HYTHE_CHANNEL_BINDING_WAIT_MS;
+  const bindingWaitTimeoutMs =
+    bindingWaitRaw && Number.isFinite(Number(bindingWaitRaw))
+      ? Math.max(50, Number(bindingWaitRaw))
+      : undefined;
+
   const busyFlagFile = process.env.HYTHE_CHANNEL_BUSY_FILE || '';
   const writeTimeoutRaw = process.env.HYTHE_CHANNEL_WRITE_TIMEOUT_MS;
   const writeTimeoutMs =
@@ -858,6 +1045,8 @@ async function runCli(): Promise<void> {
     agentId,
     socketPath,
     bindingRecordFile,
+    expectedLaunchId,
+    bindingWaitTimeoutMs,
     trialBundle: { settingsFile, mcpConfigFile, launchScriptFile },
     isBusy: busyFlagFile ? () => fs.existsSync(busyFlagFile) : undefined,
     writeTimeoutMs,

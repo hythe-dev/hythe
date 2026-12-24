@@ -2,32 +2,37 @@
 /**
  * Trusted Per-Launch Supervisor for the dedicated restricted trial lane (`doorbell-trial-claude`).
  *
- * Security & Lifecycle Design (Rev 4 / N1):
+ * Security & Lifecycle Design (Rev 5 / N1 + R1 + R2):
  * 1. Validates the local restricted trial bundle (`settings.json`, `mcp-config.json`,
  *    `launch-trial-lane.sh`) before spawning anything (rejecting hooks, plugins, extra MCP
  *    servers, and bypass flags).
  * 2. Generates a fresh ephemeral `launchId` (UUID) and 256-bit `sessionSecret` per launch.
- * 3. Spawns the restricted session process directly with the pinned restricted argv
- *    (`--restricted`, `--tools ""`, `--permission-mode dontAsk`, `--disable-slash-commands`,
- *    `--strict-mcp-config`, `--dangerously-load-development-channels server:hythe-doorbell-channel`,
- *    `--mcp-config`, `--settings`, `--allowedTools`, `--disallowedTools`) — NO shell interpolation.
- * 4. Reads the child's kernel `/proc/<sessionPid>/stat` start-time ticks and writes the
- *    owner-only (`0600`) `bindingRecordFile` atomically so BOTH the `hythe-doorbell-channel`
- *    MCP server AND `ClaudeChannelAdapter` can verify live `/proc` process lineage, restricted
- *    cmdline flags, and mutual HMAC authentication.
- * 5. Ties the binding record lifetime to the spawned session: when the session exits (or on
- *    SIGINT/SIGTERM), removes ONLY the binding record carrying this launch's `launchId`.
- *
- * Trust Boundary Note: Operates within the same-UID Linux user trust boundary.
+ * 3. Spawns the restricted session directly with the pinned restricted argv (NO shell).
+ * 4. Transactional startup (R1): installs child error/exit handlers immediately upon spawn;
+ *    if `/proc` inspection, binding-record publication, or optional channel readiness check
+ *    fails, stops and reaps the child, deletes ONLY this launch's temp/record state, and rejects.
+ * 5. Channel readiness reporting (R2): when `waitForChannelReadyMs > 0`, verifies that the
+ *    bound channel endpoint actually comes up with matching `launchId`, `sessionPid`, mutual
+ *    HMAC response, and descendant `/proc` lineage; fails closed (stopping/reaping the child)
+ *    instead of presenting an unusable session as ready.
+ * 6. Ties the binding record lifetime to the spawned session: on exit or SIGINT/SIGTERM/SIGHUP,
+ *    removes ONLY the binding record carrying this launch's `launchId`.
  */
 import { execFileSync, spawn, type ChildProcess, type StdioOptions } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import {
+  computeChannelRequestHmac,
+  computeChannelResponseHmac,
+  isPlainObject,
   readLaunchBindingRecord,
   readProcInfo,
+  timingSafeHexEqual,
+  verifyProcessLineage,
   writeLaunchBindingRecordAtomic,
+  type AtomicWriteFsOps,
   type LaunchBindingRecord,
 } from './launch-binding.js';
 import { expandHomePath } from './secrets.js';
@@ -52,6 +57,17 @@ export interface TrialLauncherOptions {
   stdio?: StdioOptions;
   /** Optional extra environment variables passed to the session process. */
   extraEnv?: Record<string, string>;
+  /**
+   * Optional bounded wait in ms after publishing the binding record to confirm that the
+   * channel server endpoint becomes reachable for this exact launch (R2). If > 0 and the
+   * channel endpoint does not answer with valid mutual HMAC + lineage before timeout,
+   * startup fails closed and stops/reaps the spawned session.
+   */
+  waitForChannelEndpointMs?: number;
+  /** Optional test hook invoked right before atomic publication of the binding record (for R2 slow-publish tests). */
+  beforePublishRecordHook?: () => Promise<void> | void;
+  /** Optional filesystem op overrides for injected write/fsync/rename failure tests (R1). */
+  recordWriteFsOps?: AtomicWriteFsOps;
 }
 
 export function buildRestrictedSessionArgs(opts: {
@@ -90,10 +106,88 @@ function resolveExecutableRealpath(bin: string): string {
   return fs.realpathSync(found);
 }
 
+async function probeBoundChannelEndpoint(
+  record: LaunchBindingRecord,
+  timeoutMs: number = 400,
+): Promise<{ reachable: boolean; mcpState?: string }> {
+  if (!fs.existsSync(record.socketPath)) {
+    return { reachable: false };
+  }
+  return new Promise((resolve) => {
+    const nonce = crypto.randomBytes(16).toString('hex');
+    const auth = computeChannelRequestHmac(record.sessionSecret, 'GET', '/status', nonce, '');
+    const req = http.request(
+      {
+        socketPath: record.socketPath,
+        path: '/status',
+        method: 'GET',
+        headers: {
+          'x-hythe-channel-nonce': nonce,
+          'x-hythe-channel-auth': auth,
+        },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => {
+          const statusCode = res.statusCode ?? 0;
+          const raw = Buffer.concat(chunks).toString('utf8');
+          const resAuth = res.headers['x-hythe-channel-response-auth'];
+          const expected = computeChannelResponseHmac(record.sessionSecret, nonce, statusCode, raw);
+          if (statusCode !== 200 || typeof resAuth !== 'string' || !timingSafeHexEqual(resAuth, expected)) {
+            resolve({ reachable: false });
+            return;
+          }
+          try {
+            const parsed = JSON.parse(raw);
+            if (!isPlainObject(parsed)) {
+              resolve({ reachable: false });
+              return;
+            }
+            if (
+              parsed.launchId !== record.launchId ||
+              parsed.sessionPid !== record.sessionPid ||
+              typeof parsed.channelPid !== 'number'
+            ) {
+              resolve({ reachable: false });
+              return;
+            }
+            const lineage = verifyProcessLineage(
+              parsed.channelPid,
+              record.sessionPid,
+              record.sessionStartTimeTicks,
+            );
+            if (!lineage.ok) {
+              resolve({ reachable: false });
+              return;
+            }
+            resolve({
+              reachable: true,
+              mcpState: typeof parsed.mcpState === 'string' ? parsed.mcpState : undefined,
+            });
+          } catch {
+            resolve({ reachable: false });
+          }
+        });
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy();
+      resolve({ reachable: false });
+    });
+    req.on('error', () => {
+      resolve({ reachable: false });
+    });
+    req.end();
+  });
+}
+
 export class TrialLaneLauncher {
   private readonly opts: TrialLauncherOptions;
   private child: ChildProcess | null = null;
   private record: LaunchBindingRecord | null = null;
+  private childExitPromise: Promise<void> | null = null;
 
   constructor(opts: TrialLauncherOptions) {
     this.opts = {
@@ -114,6 +208,30 @@ export class TrialLaneLauncher {
 
   public getChild(): ChildProcess | null {
     return this.child;
+  }
+
+  private async terminateAndReapChild(child: ChildProcess, exitPromise: Promise<void>): Promise<void> {
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // already gone
+      }
+      await Promise.race([
+        exitPromise,
+        new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
+      ]);
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // already gone
+        }
+        await exitPromise;
+      }
+    } else {
+      await exitPromise;
+    }
   }
 
   public async start(): Promise<LaunchBindingRecord> {
@@ -161,39 +279,100 @@ export class TrialLaneLauncher {
     });
     this.child = child;
 
-    if (!child.pid) {
-      throw new Error('Failed to spawn restricted session process (missing PID)');
-    }
-
-    const procInfo = readProcInfo(child.pid);
-    if (!procInfo) {
-      child.kill('SIGTERM');
-      throw new Error(`Unable to read /proc/${child.pid} for spawned restricted session`);
-    }
-
-    const record: LaunchBindingRecord = {
-      version: 1,
-      launchId,
-      agentId: this.opts.agentId,
-      trialBundleHash: bundleCheck.bundleHash,
-      sessionSecret,
-      socketPath: this.opts.socketPath,
-      supervisorPid: process.pid,
-      sessionPid: child.pid,
-      sessionStartTimeTicks: procInfo.startTimeTicks,
-      expectedSessionExe,
-      settingsFile: this.opts.trialBundle.settingsFile,
-      mcpConfigFile: this.opts.trialBundle.mcpConfigFile,
-      createdAt: new Date().toISOString(),
-    };
-    writeLaunchBindingRecordAtomic(this.opts.bindingRecordFile, record);
-    this.record = record;
-
-    child.once('exit', () => {
-      this.cleanupOwnBindingRecord();
+    // R1: Install child error & exit lifecycle handlers IMMEDIATELY after spawn.
+    let spawnErr: Error | null = null;
+    let exited = false;
+    const exitPromise = new Promise<void>((resolve) => {
+      child.once('error', (err) => {
+        spawnErr = err;
+        exited = true;
+        this.cleanupOwnBindingRecord();
+        resolve();
+      });
+      child.once('exit', () => {
+        exited = true;
+        this.cleanupOwnBindingRecord();
+        resolve();
+      });
     });
+    this.childExitPromise = exitPromise;
 
-    return { ...record };
+    try {
+      if (!child.pid) {
+        throw spawnErr ?? new Error('Failed to spawn restricted session process (missing PID)');
+      }
+
+      const procInfo = readProcInfo(child.pid);
+      if (!procInfo) {
+        throw new Error(`Unable to read /proc/${child.pid} for spawned restricted session`);
+      }
+
+      const record: LaunchBindingRecord = {
+        version: 1,
+        launchId,
+        agentId: this.opts.agentId,
+        trialBundleHash: bundleCheck.bundleHash,
+        sessionSecret,
+        socketPath: this.opts.socketPath,
+        supervisorPid: process.pid,
+        sessionPid: child.pid,
+        sessionStartTimeTicks: procInfo.startTimeTicks,
+        expectedSessionExe,
+        settingsFile: this.opts.trialBundle.settingsFile,
+        mcpConfigFile: this.opts.trialBundle.mcpConfigFile,
+        createdAt: new Date().toISOString(),
+      };
+
+      if (this.opts.beforePublishRecordHook) {
+        await this.opts.beforePublishRecordHook();
+      }
+
+      if (exited || spawnErr) {
+        throw spawnErr ?? new Error('Restricted session exited before binding record publication');
+      }
+
+      writeLaunchBindingRecordAtomic(
+        this.opts.bindingRecordFile,
+        record,
+        this.opts.recordWriteFsOps,
+      );
+      this.record = record;
+
+      // R2: If configured, verify that the channel endpoint actually starts for this exact launch
+      // instead of presenting an unusable session as ready.
+      const waitMs = this.opts.waitForChannelEndpointMs ?? 0;
+      if (waitMs > 0) {
+        const deadline = Date.now() + waitMs;
+        let endpointUp = false;
+        while (Date.now() < deadline) {
+          if (exited) {
+            throw new Error('Restricted session exited before channel endpoint became reachable');
+          }
+          const probe = await probeBoundChannelEndpoint(record, 300);
+          if (probe.reachable) {
+            endpointUp = true;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        if (!endpointUp) {
+          throw new Error(
+            `Channel endpoint did not start within ${waitMs}ms for launch ${launchId} (failing closed)`,
+          );
+        }
+      }
+
+      return { ...record };
+    } catch (err) {
+      // R1 transactional rollback: stop & reap child, remove ONLY this launch's binding record,
+      // and leave zero live child or successful-launch state.
+      await this.terminateAndReapChild(child, exitPromise);
+      this.cleanupOwnBindingRecord();
+      this.child = null;
+      this.record = null;
+      this.childExitPromise = null;
+      throw err;
+    }
   }
 
   public cleanupOwnBindingRecord(): void {
@@ -211,22 +390,14 @@ export class TrialLaneLauncher {
 
   public async stop(): Promise<void> {
     const child = this.child;
-    if (child && child.exitCode === null && child.signalCode === null) {
-      const exited = new Promise<void>((resolve) => {
-        child.once('exit', () => resolve());
-      });
-      child.kill('SIGTERM');
-      await Promise.race([
-        exited,
-        new Promise<void>((resolve) => setTimeout(resolve, 2000)),
-      ]);
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill('SIGKILL');
-        await exited;
-      }
+    const exitPromise = this.childExitPromise;
+    if (child && exitPromise) {
+      await this.terminateAndReapChild(child, exitPromise);
     }
     this.cleanupOwnBindingRecord();
     this.child = null;
+    this.record = null;
+    this.childExitPromise = null;
   }
 }
 
@@ -273,6 +444,7 @@ async function runCli(): Promise<void> {
   };
   process.on('SIGINT', () => void forwardSignal());
   process.on('SIGTERM', () => void forwardSignal());
+  process.on('SIGHUP', () => void forwardSignal());
 
   if (child) {
     child.once('exit', (code) => {

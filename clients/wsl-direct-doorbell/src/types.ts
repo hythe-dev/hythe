@@ -131,10 +131,24 @@ export interface DoorbellConfig {
   postDeliverDelayMs: number;
   /** HTTP request timeout in ms for Hythe MCP calls (default: 10000). */
   httpTimeoutMs: number;
-  /** Timeout in ms to wait for the lane to reply on Hythe citing messageId before marking `no_reply` (default: 120000). */
+  /** Timeout in ms to wait for the lane to reply on Hythe citing messageId before marking `no_reply` (default: 600000 = 10 min). */
   replyTimeoutMs: number;
-  /** Poll interval in ms for checking whether an awaiting_reply ring received a reply on Hythe (default: 5000). */
+  /** Window in ms after delivery during which a valid late reply still upgrades `no_reply` -> `replied` without resending (default: 3600000 = 60 min). */
+  lateReplyWatchMs: number;
+  /** Poll interval in ms for checking whether an awaiting_reply/watchable ring received a reply on Hythe (default: 5000). */
   replyPollIntervalMs: number;
+  /** Max retries for transient `getMessageMetadata` failures before giving up (default: 5). */
+  maxMetadataFetchRetries: number;
+  /** Base backoff in ms for metadata fetch retries (default: 500). */
+  metadataRetryBaseMs: number;
+  /** Max backoff in ms for metadata fetch retries (default: 10000). */
+  metadataRetryMaxMs: number;
+  /** Max retries for transient connect-time reconcile/`whoami` failures while connected (default: 5). */
+  maxReconcileRetries: number;
+  /** Base backoff in ms for connect-time reconcile retries (default: 500). */
+  reconcileRetryBaseMs: number;
+  /** Max backoff in ms for connect-time reconcile retries (default: 10000). */
+  reconcileRetryMaxMs: number;
   /** Max 20-message pages to read in a single connect-time reconciliation pass (default: 10 = 200 msgs). */
   maxReconcilePages: number;
   /** Max 20-message pages to search per reply-lookup pass while awaiting_reply (default: 10 = 200 msgs). */
@@ -209,6 +223,7 @@ export interface DedupeRecord {
   deliveredAt?: number;
   replyMessageId?: string;
   repliedAt?: number;
+  lateReply?: boolean;
   reason?: string;
 }
 

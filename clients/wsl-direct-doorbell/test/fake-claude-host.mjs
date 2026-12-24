@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 /**
- * Isolated fake restricted Claude host process for Rev 4 tests (NEVER starts real Claude).
+ * Isolated fake restricted Claude host process for Rev 5 tests (NEVER starts real Claude).
  *
  * Spawned by `TrialLaneLauncher` using `process.execPath` with the exact pinned restricted
- * CLI flags in its real `/proc/<pid>/cmdline`. Reads `--mcp-config`, waits for the supervisor's
- * `bindingRecordFile` to appear, spawns `dist/claude-channel-server.js` as its real OS child
- * process over stdio pipes, performs the requested MCP handshake mode, and logs every received
- * MCP JSON frame to `FAKE_HOST_FRAMES_LOG`.
+ * CLI flags in its real `/proc/<pid>/cmdline`. Immediately spawns `dist/claude-channel-server.js`
+ * as its real OS child process over stdio pipes WITHOUT any protective wait for
+ * `bindingRecordFile` — proving `ClaudeChannelMcpServer`'s own bounded fail-closed startup
+ * barrier (R2) handles fast-host / slow-publication ordering cleanly.
  */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -20,31 +20,31 @@ function getFlag(name) {
 }
 
 const mcpConfigPath = getFlag('--mcp-config');
-const bindingRecordFile = process.env.HYTHE_CHANNEL_BINDING_RECORD_FILE || '';
 const framesLog = process.env.FAKE_HOST_FRAMES_LOG || '';
 const cmdFile = process.env.FAKE_HOST_CMD_FILE || '';
 const stderrLog = process.env.FAKE_HOST_STDERR_LOG || '';
 const handshakeMode = process.env.FAKE_HOST_HANDSHAKE || 'full'; // 'full' | 'init_only' | 'none' | 'initialized_before_init'
-
-async function waitForFile(filePath, timeoutMs = 4000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (fs.existsSync(filePath)) return true;
-    await new Promise((r) => setTimeout(r, 15));
-  }
-  return false;
-}
+const skipSpawnChannel = process.env.FAKE_HOST_SKIP_CHANNEL === '1';
 
 async function main() {
-  if (!mcpConfigPath || !bindingRecordFile) {
-    process.stderr.write('fake-claude-host missing --mcp-config or HYTHE_CHANNEL_BINDING_RECORD_FILE\n');
+  if (!mcpConfigPath) {
+    process.stderr.write('fake-claude-host missing --mcp-config\n');
     process.exit(2);
   }
 
-  const ready = await waitForFile(bindingRecordFile, 4000);
-  if (!ready) {
-    process.stderr.write('fake-claude-host timed out waiting for bindingRecordFile\n');
-    process.exit(3);
+  // Optional mode for R1/R2 failure tests where host stays alive without starting a channel server.
+  if (skipSpawnChannel) {
+    const keepAlive = setInterval(() => {}, 60_000);
+    process.on('SIGTERM', () => {
+      clearInterval(keepAlive);
+      process.exit(0);
+    });
+    process.on('SIGINT', () => {
+      clearInterval(keepAlive);
+      process.exit(0);
+    });
+    await new Promise(() => {});
+    return;
   }
 
   const mcpCfg = JSON.parse(fs.readFileSync(mcpConfigPath, 'utf8'));
@@ -54,7 +54,7 @@ async function main() {
     process.exit(4);
   }
 
-  // Spawn `claude-channel-server.js` directly via process.execPath so we are its direct parent.
+  // Spawn `claude-channel-server.js` IMMEDIATELY (no file wait — exercises R2 real barrier!).
   const serverScriptIdx = chEntry.args.findIndex((a) => a.endsWith('claude-channel-server.js'));
   const serverArgs = chEntry.args.slice(serverScriptIdx);
 
@@ -96,7 +96,6 @@ async function main() {
     }
   });
 
-  // Trigger initial MCP handshake according to configured mode.
   if (handshakeMode === 'full' || handshakeMode === 'init_only') {
     child.stdin.write(
       JSON.stringify({
@@ -115,7 +114,6 @@ async function main() {
     );
   }
 
-  // Optional command file watcher for tests (send raw MCP lines, close stdin EOF, etc.).
   let processedCmdCount = 0;
   let cmdTimer = null;
   if (cmdFile) {

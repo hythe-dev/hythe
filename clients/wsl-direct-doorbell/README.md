@@ -1,4 +1,4 @@
-# Hythe Direct Doorbell for WS01 WSL Lanes (Rev 4)
+# Hythe Direct Doorbell for WS01 WSL Lanes (Rev 5)
 
 An outbound-only Node.js/TypeScript service that subscribes to Hythe's Message Hub WebSocket (`port 3004`) on behalf of allowlisted WSL lanes and delivers fixed `[HYTHE RING]` wake notifications ONLY over native push/queue mechanisms — **with tmux typing delivery completely removed**, **never** passing message bodies/previews, **never** auto-resending `unclear` deliveries, and **all 8 lanes disabled (`enabled: false`) by default**.
 
@@ -19,22 +19,23 @@ An outbound-only Node.js/TypeScript service that subscribes to Hythe's Message H
 
 ## 2. Trusted Per-Launch Binding & Hardened MCP Channel (`doorbell-trial-claude`, Rev 4 N1–N5)
 
-### Per-Launch Supervisor Binding & Same-UID Trust Assumption (N1)
-- **Trusted launcher/supervisor (`src/trial-launcher.ts`):**
+### Per-Launch Supervisor Binding & Same-UID Trust Assumption (N1 + R1–R4)
+- **Transactional trusted launcher/supervisor (`src/trial-launcher.ts`):**
   1. Validates `settings.json` (enforcing a strict top-level key allowlist `["permissions"]` — rejecting ANY `hooks`, `SessionStart`, `plugins`, `enabledPlugins`, or extra marketplaces), `mcp-config.json` (ONLY `hythe` + `hythe-doorbell-channel`), and `launch-trial-lane.sh` (zero bypass/hook/plugin flags).
   2. Generates a fresh ephemeral `launchId` (UUID) and 256-bit `sessionSecret` per launch.
-  3. Spawns the restricted session directly (no shell) with the pinned restricted argv (`--restricted`, `--tools ""`, `--permission-mode dontAsk`, `--disable-slash-commands`, `--strict-mcp-config`, `--dangerously-load-development-channels server:hythe-doorbell-channel`, `--mcp-config`, `--settings`, `--allowedTools`, `--disallowedTools`).
-  4. Reads the spawned session's kernel `/proc/<sessionPid>/stat` start-time ticks (blocking PID reuse) and writes a mode-`0600` atomic `bindingRecordFile` (`~/.local/state/hythe-wsl-direct-doorbell/channels/doorbell-trial-claude.launch.json`), deleting it automatically when the session exits.
+  3. Spawns the restricted session directly (no shell) with the pinned restricted argv (`--restricted`, `--tools ""`, `--permission-mode dontAsk`, `--disable-slash-commands`, `--strict-mcp-config`, `--dangerously-load-development-channels server:hythe-doorbell-channel`, `--mcp-config`, `--settings`, `--allowedTools`, `--disallowedTools`) and installs child error/exit handlers immediately.
+  4. Reads the spawned session's kernel `/proc/<sessionPid>/stat` start-time ticks (blocking PID reuse) and writes a mode-`0600` atomic `bindingRecordFile` (`~/.local/state/hythe-wsl-direct-doorbell/channels/doorbell-trial-claude.launch.json`). If `/proc` inspection, `write`/`fsync`/`rename`, or optional channel readiness probing fails, startup rolls back transactionally: terminates and reaps the child, deletes ONLY this launch's temporary/record file, and rejects (R1 + R2).
+  5. Ties the binding record lifetime to the spawned session (handles `SIGINT`, `SIGTERM`, and `SIGHUP`, deleting only its own `launchId` record on exit).
 - **Channel server (`src/claude-channel-server.ts`) & Adapter (`src/delivery.ts`) dual verification:**
-  - At startup, `ClaudeChannelMcpServer` verifies via Linux `/proc` that **it itself is an OS descendant** of `bindingRecord.sessionPid` (matching kernel `sessionStartTimeTicks`) and that `/proc/<sessionPid>/cmdline` contains all required restricted flags (refusing to start under an unrestricted host!).
-  - On every `preflight()` and `deliver()`, `ClaudeChannelAdapter` independently verifies `/proc/<sessionPid>` (alive, same UID, matching `sessionStartTimeTicks`, matching `expectedSessionExe`, restricted `/proc/<sessionPid>/cmdline`), verifies `verifyProcessLineage(channelPid, sessionPid, sessionStartTimeTicks)` for the peer PID, AND requires **mutual HMAC-SHA256** (`x-hythe-channel-nonce`, `x-hythe-channel-auth`, `x-hythe-channel-response-auth`) over the exact raw request and response bytes using the ephemeral `sessionSecret` — defeating any rogue same-UID HTTP peer that does not hold the per-launch secret or lineage.
-- **Explicit Same-UID Trust Boundary Assumption:** Under Linux/POSIX, processes running as the same unprivileged UID can read each other's `0600` files and inspect `/proc`. This per-launch binding operates within the **same-UID local-user trust boundary**: it fail-closed defends against misconfiguration, unrestricted launches, stale/reused PIDs, accidental socket collisions, and unauthenticated/non-MCP peers — it is **NOT** a kernel sandbox against malicious code already running as the same UID.
+  - At startup, `ClaudeChannelMcpServer` runs a bounded fail-closed wait (`bindingWaitTimeoutMs`, default `5000 ms`) for the binding record matching THIS launch's `HYTHE_LAUNCH_ID` AND THIS process's real OS parent lineage (never accepting an unrelated old record — R2), and independently verifies `/proc/<sessionPid>/cmdline` and resolved `/proc/<sessionPid>/exe` (failing closed if `/proc/<pid>/exe` is unreadable or expected exe cannot be resolved — R4).
+  - On every `preflight()` and `deliver()`, `ClaudeChannelAdapter` independently verifies `/proc/<sessionPid>` (alive, same UID, matching `sessionStartTimeTicks`, readable & matching `/proc/<sessionPid>/exe`, restricted `/proc/<sessionPid>/cmdline`), verifies `verifyProcessLineage(channelPid, sessionPid, sessionStartTimeTicks)`, AND requires **mutual HMAC-SHA256** (`x-hythe-channel-nonce`, `x-hythe-channel-auth`, `x-hythe-channel-response-auth`) over raw request and response bytes using `sessionSecret`.
+- **Explicit Same-UID Trust Boundary & `/proc` Note:** Under Linux/POSIX, processes running as the same unprivileged UID can read each other's `0600` files and inspect `/proc`, and `/proc/<pid>/cmdline` reflects process memory rather than an immutable kernel exec record (if a binary mutates its argv/process title at runtime, verification fails closed). This per-launch binding operates within the **same-UID local-user trust boundary** and is **NOT** a kernel sandbox against malicious code already running as the same UID.
 
-### Channel Lifecycle, Socket Ownership, Fixed Line, & Input Hardening (N2–N5)
+### Channel Lifecycle, Serialized Socket Ownership, Fixed Line, & Input Hardening (N2–N5 + R3)
 - **Strict MCP lifecycle (N2):** `uninitialized` -> `initializing` (on `initialize`) -> `ready` (**only** on `notifications/initialized` after `initialize`) -> `closed`. Declares ONLY `capabilities.experimental["claude/channel"] = {}` (zero `claude/channel/permission`, zero tools). Immediately revokes readiness and closes the Unix socket on MCP stdin `end`/`close`/`error` or stdout `close`/`error`. Handles stdout write errors and backpressure (`write() === false`) with a bounded drain timeout, returning `502`/`504` (`uncertain: true`) so the doorbell marks `unclear` and NEVER auto-resends.
-- **Instance-safe Unix socket ownership (N3):** `start()` runs a conservative connect probe (`probeUnixSocketLiveness`) and refuses to replace a live endpoint; unlinks an existing socket ONLY on `ECONNREFUSED` (confirmed stale) with matching owner UID; tracks `(dev, ino)` of its created socket so `stop()` removes ONLY the socket created by that instance.
+- **Serialized, instance-safe Unix socket ownership (N3 + R3):** Stale-socket liveness probing, stale unlink, and atomic `bind(temp)` -> `chmod 0600` -> `linkSync(temp, socketPath)` publication are serialized under an exclusive mode-`0600` lock file (`O_CREAT|O_EXCL`) in the `0700` socket directory so concurrent stale starts can NEVER unlink another instance's newly live socket. `stop()` unlinks `socketPath` ONLY when `(dev, ino)` matches the socket created by that instance.
 - **Server-constructed canonical fixed ring line (N4):** `POST /ring` builds the notification line server-side from validated `messageId`/`sender` tokens plus immutable `READ_AND_REPLY_ONLY_LIMITS` and rejects any caller-supplied trailing text (`400 ring_line_mismatch_canonical`).
-- **Malformed payload resilience (N5):** Rejects JSON `null`, arrays, scalars, invalid field types, malformed JSON, and payloads `> 4096` bytes cleanly on both HTTP and MCP stdio without crashing.
+- **Malformed payload resilience & explicit size caps (N5 + D5):** Rejects JSON `null`, arrays, scalars, invalid field types, and malformed JSON cleanly on both HTTP (`400`) and MCP stdio (individual JSON-RPC `-32700`/`-32600`/`-32602` replies) without crashing. Distinct size caps: HTTP request bodies are capped at **4,096 bytes** (`413 payload_too_large`), while the MCP stdio line buffer is cleared if an unterminated line exceeds **65,536 UTF-16 code units** (JS string length).
 
 ### Honest Scope Accounting (What IS vs IS NOT Proven Yet)
 - **Proven in isolated tests:** Strict bundle validation (including hook/plugin rejection), `TrialLaneLauncher` + real OS child-process `/proc` lineage + mutual HMAC verification with fake restricted host processes, MCP lifecycle/EOF/backpressure handling, instance-safe socket ownership, canonical fixed-line enforcement, malformed payload resilience, and binary check confirming `--channels` / `--dangerously-load-development-channels` in installed `claude 2.1.357`.
@@ -47,9 +48,16 @@ An outbound-only Node.js/TypeScript service that subscribes to Hythe's Message H
 
 1. **Zero preview / body leakage:** Drops `content.preview` on `message.new`; fetches exact `messageId` via `POST /mcp` (`get_message_detail` with `markAsRead: false`) and discards content/summary.
 2. **7-Point Pre-Delivery Recheck (fail-closed):** Checked on enqueue AND right before delivery (`tenant`, target lane, credential-proven allowed sender, `task`/`query` only, direct `metadata.original.{requestedTo,requestedFrom}`, freshness capped `<= 7 days`, active non-archived/non-superseded).
-3. **Mandatory `heartbeat.ack`, sleep/clock-jump reconnect, & bounded paginated connect-time reconcile (F5):** Buffers WS events on every connect, runs one bounded paginated reconciliation pass (`limit: 20`, up to `maxReconcilePages`, logging `connect_reconcile_overflow` on cap), drains buffered events through dedupe.
-4. **Durable dedupe `(tenant, lane, messageId)` + permanent `unclear` tombstones (F4 + F7):** Persists `in_progress` durably before delivery; `unclear`/`in_progress`/`awaiting_reply` are NEVER evicted by age or capacity; terminal `replied`/`no_reply` are only pruned once strictly older than `maxMessageAgeMs + maxFutureSkewMs`. Orderly `stop()` awaits in-flight deliveries; real `SIGKILL` recovery promotes `in_progress` to `unclear` without resending.
-5. **Credential-attributed, paginated Ring -> Reply verification (F3 + F5):** Requires `get_message_detail(..., markAsRead: false)` with `attributionSource === "credential"`, `authoredBy === laneId`, `from === laneId`, `to === originalSender`, and `messageId` citation. (Observe-mode base `x-api-key` limitation vs future `agentAuthMode=required` noted.)
+3. **Mandatory `heartbeat.ack`, sleep/clock-jump reconnect, freshness-window reconcile, & bounded retries (F5 + M1 + M2):**
+   - Buffers WS events on every connect, runs one bounded paginated **freshness-window** reconciliation pass (`unreadOnly: false`, `since = now - maxMessageAgeMs`, `limit: 20`, up to `maxReconcilePages`, logging `connect_reconcile_overflow` on cap) so messages marked read before being rung are still recovered and deduplicated.
+   - Transient `whoami` or catch-up reconcile errors retry with bounded exponential backoff while connected (`maxReconcileRetries`, logging `connect_reconcile_gave_up` if exhausted).
+   - Transient `getMessageMetadata` failures retain the `messageId` and retry with bounded exponential backoff until delivered, gate-rejected, expired, or `maxMetadataFetchRetries` exhausted (`ring_metadata_fetch_gave_up`).
+4. **Exclusive single-instance lock + durable dedupe `(tenant, lane, messageId)` + permanent `unclear` tombstones (F4 + F7 + M3):**
+   - Acquires an exclusive mode-`0600` lock (`${dedupeFile}.lock`, `O_CREAT|O_EXCL`) **before** loading `DurableDedupeStore`, refusing a second live service copy and safely recovering stale locks after crashes.
+   - Persists `in_progress` durably before delivery; `unclear`/`in_progress`/`awaiting_reply` are NEVER evicted by age or capacity; terminal `replied`/`no_reply` are only pruned once strictly older than `maxMessageAgeMs + maxFutureSkewMs`. Orderly `stop()` awaits in-flight deliveries; real `SIGKILL` recovery promotes `in_progress` to `unclear` without resending.
+5. **Credential-attributed, paginated Ring -> Reply verification + late-reply acceptance (F3 + F5 + M4):**
+   - Requires `get_message_detail(..., markAsRead: false)` with `attributionSource === "credential"`, `authoredBy === laneId`, `from === laneId`, `to === originalSender`, and `messageId` citation.
+   - Marks `no_reply` after `replyTimeoutMs` (default `600,000 ms` = 10 min) without resending, while continuing to accept valid late replies within `lateReplyWatchMs` (default `3,600,000 ms` = 60 min, upgrading `no_reply` -> `replied` with `ring_late_reply_confirmed`). (Observe-mode base `x-api-key` limitation vs future `agentAuthMode=required` noted.)
 
 ---
 
@@ -59,6 +67,8 @@ An outbound-only Node.js/TypeScript service that subscribes to Hythe's Message H
 npx tsc -p clients/wsl-direct-doorbell/tsconfig.json
 node clients/wsl-direct-doorbell/test/doorbell.test.mjs
 ```
+
+> **CI Note:** Repository GitHub Actions (`.github/workflows/ci.yml`) runs root `typecheck`, `build`, `ci:schemas`, and release-tree checks; it does **not** currently execute `clients/wsl-direct-doorbell/test/doorbell.test.mjs` (which exercises local throwaway `tmux` sockets and read-only checks against the installed `claude` CLI). Run the command above locally to verify all isolated doorbell cases.
 
 ---
 
@@ -95,19 +105,54 @@ node clients/wsl-direct-doorbell/test/doorbell.test.mjs
    rm -f ~/.local/state/hythe-wsl-direct-doorbell/OFF
    ```
 
-## 6. Emergency Off Switch & Rollback Steps (No `sudo`)
+## 6. Emergency Off Switch & Supervised Rollback Steps (No `sudo` — R5)
 
 ```bash
-# Instant off switch (blocks all deliveries immediately):
+# 1. Instant off switch (blocks all deliveries immediately):
 touch ~/.local/state/hythe-wsl-direct-doorbell/OFF
 
-# Full rollback:
+# 2. Stop and disable the doorbell systemd --user service:
 systemctl --user disable --now hythe-wsl-direct-doorbell.service
 rm -f ~/.config/systemd/user/hythe-wsl-direct-doorbell.service
 systemctl --user daemon-reload
-tmux -L devfleet kill-session -t doorbell-trial 2>/dev/null || true
+
+# 3. Ownership-verified graceful stop of the trial supervisor & its bound session:
+#    Reads supervisorPid/sessionPid from the launch binding record, verifies `/proc`
+#    cmdline/start-time ownership, sends SIGTERM to the supervisor, and waits for it
+#    to stop/reap the child and clean up the binding record and channel socket.
+node -e '
+const fs = require("fs");
+const path = require("path");
+const os = require("os");
+const recPath = path.join(os.homedir(), ".local/state/hythe-wsl-direct-doorbell/channels/doorbell-trial-claude.launch.json");
+if (!fs.existsSync(recPath)) { console.log("No active trial launch record."); process.exit(0); }
+const rec = JSON.parse(fs.readFileSync(recPath, "utf8"));
+const cmd = fs.readFileSync(`/proc/${rec.supervisorPid}/cmdline`, "utf8").split("\0");
+if (!cmd.some((a) => a.endsWith("trial-launcher.js")) || !cmd.includes("doorbell-trial-claude")) {
+  throw new Error(`Refusing to signal PID ${rec.supervisorPid}: not doorbell-trial-claude supervisor`);
+}
+process.kill(rec.supervisorPid, "SIGTERM");
+const deadline = Date.now() + 5000;
+while (Date.now() < deadline && (fs.existsSync(recPath) || fs.existsSync(rec.socketPath))) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+}
+console.log({ recordRemoved: !fs.existsSync(recPath), socketRemoved: !fs.existsSync(rec.socketPath) });
+'
+
+# Optional ONLY if you explicitly created a dedicated tmux session for this trial and verified
+# its pane PID matches the stopped supervisor/session (never run blindly against an unverified name):
+# tmux -L devfleet list-panes -t doorbell-trial -F '#{pane_pid} #{pane_current_command}'
+# tmux -L devfleet kill-session -t doorbell-trial
+
+# 4. Remove doorbell config and trial bundle templates:
 rm -f ~/.config/hythe/wsl-direct-doorbell.json
-rm -rf ~/.config/hythe/doorbell-trial ~/.local/state/hythe-wsl-direct-doorbell
+rm -rf ~/.config/hythe/doorbell-trial
+
+# 5. Dedupe state preservation warning:
+#    `~/.local/state/hythe-wsl-direct-doorbell/dedupe.json` holds permanent no-resend `unclear`
+#    and delivered tombstones. PRESERVE it if the service may ever resume!
+#    ONLY for permanent decommission (intentionally discarding no-resend history):
+#    rm -rf ~/.local/state/hythe-wsl-direct-doorbell
 ```
 
 ## 7. Proposed Approval Sentence for Tomas

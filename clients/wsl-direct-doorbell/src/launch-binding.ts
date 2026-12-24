@@ -42,6 +42,12 @@ export interface ProcProcessInfo {
   cmdline: string[];
 }
 
+export interface AtomicWriteFsOps {
+  writeFileSync?: typeof fs.writeFileSync;
+  fsyncSync?: typeof fs.fsyncSync;
+  renameSync?: typeof fs.renameSync;
+}
+
 export function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
@@ -116,10 +122,7 @@ export function readProcInfo(pid: number): ProcProcessInfo | null {
     if (!Number.isInteger(uid)) return null;
 
     const cmdlineBuf = fs.readFileSync(`${procBase}/cmdline`);
-    const cmdline = cmdlineBuf
-      .toString('utf8')
-      .split('\0');
-    // Kernel appends a trailing NUL after the final argv element.
+    const cmdline = cmdlineBuf.toString('utf8').split('\0');
     if (cmdline.length > 0 && cmdline[cmdline.length - 1] === '') {
       cmdline.pop();
     }
@@ -188,15 +191,17 @@ export function verifyProcessLineage(
 
 /**
  * Independently verifies via `/proc/<sessionPid>` that the bound session process is alive,
- * owned by the current UID, matches `sessionStartTimeTicks` (no PID reuse), matches
- * `expectedSessionExe` (when pinned), and carries ALL required restricted CLI flags in its
- * actual kernel `/proc/<sessionPid>/cmdline` (N1).
+ * owned by the current UID, matches `sessionStartTimeTicks` (no PID reuse), has a readable
+ * resolved `/proc/<sessionPid>/exe` matching `expectedExe` (fail-closed on unreadable exe or
+ * unresolvable expected exe — R4), and carries ALL required restricted CLI flags in its
+ * kernel `/proc/<sessionPid>/cmdline` (N1).
  */
 export function verifyRestrictedSessionProcess(
   record: LaunchBindingRecord,
   expectedSessionExeOverride?: string,
+  readProcFn: (pid: number) => ProcProcessInfo | null = readProcInfo,
 ): { ok: boolean; reason?: string; detail?: string } {
-  const info = readProcInfo(record.sessionPid);
+  const info = readProcFn(record.sessionPid);
   if (!info) {
     return { ok: false, reason: 'session_process_dead_or_missing', detail: 'proc_missing' };
   }
@@ -212,10 +217,34 @@ export function verifyRestrictedSessionProcess(
     };
   }
 
-  const expectedExe = expectedSessionExeOverride
-    ? fs.realpathSync(expectedSessionExeOverride)
-    : record.expectedSessionExe;
-  if (expectedExe && info.exeRealpath && info.exeRealpath !== expectedExe) {
+  // R4: Resolve expected executable with bounded refusal; NEVER skip executable check if unreadable!
+  let expectedExe: string;
+  try {
+    const rawExpected = expectedSessionExeOverride ?? record.expectedSessionExe;
+    if (!rawExpected || typeof rawExpected !== 'string') {
+      return {
+        ok: false,
+        reason: 'expected_executable_unresolvable',
+        detail: 'missing_expected_session_exe',
+      };
+    }
+    expectedExe = fs.realpathSync(rawExpected);
+  } catch {
+    return {
+      ok: false,
+      reason: 'expected_executable_unresolvable',
+      detail: 'failed_to_resolve_expected_session_exe',
+    };
+  }
+
+  if (!info.exeRealpath) {
+    return {
+      ok: false,
+      reason: 'session_executable_unreadable',
+      detail: 'proc_exe_unreadable',
+    };
+  }
+  if (info.exeRealpath !== expectedExe) {
     return {
       ok: false,
       reason: 'session_executable_mismatch',
@@ -338,25 +367,58 @@ export function readLaunchBindingRecord(
 }
 
 /**
- * Atomically writes a mode-`0600` launch binding record (`tmp` + `fsync` + `rename`).
+ * Atomically writes a mode-`0600` launch binding record (`tmp` + `fsync` + `rename`),
+ * removing ONLY this call's temporary file if write, fsync, rename, or chmod fails (R1).
  */
-export function writeLaunchBindingRecordAtomic(filePath: string, record: LaunchBindingRecord): void {
+export function writeLaunchBindingRecordAtomic(
+  filePath: string,
+  record: LaunchBindingRecord,
+  fsOps: AtomicWriteFsOps = {},
+): void {
+  const writeFn = fsOps.writeFileSync ?? fs.writeFileSync;
+  const fsyncFn = fsOps.fsyncSync ?? fs.fsyncSync;
+  const renameFn = fsOps.renameSync ?? fs.renameSync;
+
   const resolved = path.resolve(filePath);
   const dir = path.dirname(resolved);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   fs.chmodSync(dir, 0o700);
-  const tmpPath = `${resolved}.tmp.${process.pid}.${Date.now()}`;
-  const fd = fs.openSync(
-    tmpPath,
-    fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC,
-    0o600,
-  );
+
+  const tmpPath = `${resolved}.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
+  let fd: number | null = null;
+  let renamed = false;
+
   try {
-    fs.writeFileSync(fd, JSON.stringify(record, null, 2) + '\n', 'utf8');
-    fs.fsyncSync(fd);
-  } finally {
+    fd = fs.openSync(
+      tmpPath,
+      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
+      0o600,
+    );
+    writeFn(fd, JSON.stringify(record, null, 2) + '\n', 'utf8');
+    fsyncFn(fd);
     fs.closeSync(fd);
+    fd = null;
+
+    renameFn(tmpPath, resolved);
+    renamed = true;
+    fs.chmodSync(resolved, 0o600);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error during cleanup
+      }
+    }
+    if (!renamed) {
+      try {
+        if (fs.existsSync(tmpPath)) {
+          fs.unlinkSync(tmpPath);
+        }
+      } catch {
+        // ignore temp cleanup error
+      }
+    }
+    throw err;
   }
-  fs.renameSync(tmpPath, resolved);
-  fs.chmodSync(resolved, 0o600);
 }

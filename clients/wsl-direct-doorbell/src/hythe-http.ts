@@ -208,15 +208,18 @@ export class HytheHttpClient {
   /**
    * ONE bounded paginated reconciliation pass on connect (`markAsRead: false`,
    * `includeArchived: false`, `includeSuperseded: false`).
+   * Reconciles by freshness window (`sinceIso` with `unreadOnly: false`) so messages
+   * marked read before being rung are still recovered and deduplicated by `DurableDedupeStore`.
    * Walks Hythe's 20-message pages up to `maxPages` and reports `truncated: true`
    * if `hasMore` remains true at the cap (never silently truncates — F5).
    */
   public async listUnreadMessageIds(
     auth: HytheHttpAuth,
-    opts: { maxPages?: number; pageSize?: number } = {},
+    opts: { maxPages?: number; pageSize?: number; sinceIso?: string; unreadOnly?: boolean } = {},
   ): Promise<UnreadReconcileResult> {
     const maxPages = Math.max(1, opts.maxPages ?? 10);
     const pageSize = Math.min(20, Math.max(1, opts.pageSize ?? 20));
+    const unreadOnly = opts.unreadOnly ?? !opts.sinceIso;
     const seen = new Set<string>();
     const ids: string[] = [];
     let offset = 0;
@@ -225,16 +228,20 @@ export class HytheHttpClient {
     let totalReported: number | null = null;
 
     for (let page = 0; page < maxPages; page++) {
-      const payload = await this.callTool(auth, 'get_ai_messages', {
+      const toolArgs: Record<string, unknown> = {
         agentId: auth.agentId,
-        unreadOnly: true,
+        unreadOnly,
         includeArchived: false,
         includeSuperseded: false,
         markAsRead: false,
         compact: true,
         limit: pageSize,
         offset,
-      });
+      };
+      if (opts.sinceIso) {
+        toolArgs.since = opts.sinceIso;
+      }
+      const payload = await this.callTool(auth, 'get_ai_messages', toolArgs);
       pagesFetched++;
       if (!payload || typeof payload !== 'object') {
         break;

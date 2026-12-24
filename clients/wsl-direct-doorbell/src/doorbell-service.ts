@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { DurableDedupeStore, makeDedupeKey } from './dedupe.js';
+import { DurableDedupeStore, ServiceInstanceLock, makeDedupeKey } from './dedupe.js';
 import { createDeliveryAdapter, type DeliveryAdapter } from './delivery.js';
 import { evaluateRingGate, formatRingLine } from './gate.js';
 import { LaneHubClient, type IncomingHubEvent } from './hub-client.js';
@@ -10,6 +10,14 @@ import { readProtectedSecretFile } from './secrets.js';
 import { loadAndVerifyTrialLaneBundle } from './trial-enforcement.js';
 import type { DoorbellConfig, LaneConfig, PendingRing } from './types.js';
 
+interface MetadataRetryState {
+  attempts: number;
+  firstSeenAt: number;
+  eventTenantId: string | null;
+  source: 'ws' | 'catchup' | 'buffered';
+  timer: NodeJS.Timeout | null;
+}
+
 interface LaneRuntime {
   lane: LaneConfig;
   auth: HytheHttpAuth;
@@ -17,9 +25,11 @@ interface LaneRuntime {
   hub: LaneHubClient;
   verifiedTenantId: string | null;
   reconciling: boolean;
+  reconcileRetryTimer: NodeJS.Timeout | null;
   bufferedEvents: IncomingHubEvent[];
   pending: PendingRing[];
   inFlightIds: Set<string>;
+  metadataRetries: Map<string, MetadataRetryState>;
   processing: boolean;
   processingPromise: Promise<void> | null;
   pollTimer: NodeJS.Timeout | null;
@@ -35,26 +45,29 @@ export interface DirectDoorbellHooks {
 }
 
 /**
- * Direct Doorbell Service for WS01 WSL lanes (Rev 3).
+ * Direct Doorbell Service for WS01 WSL lanes (Rev 5).
  * - Outbound WebSocket only (zero listening ports).
+ * - Acquires an exclusive single-instance lock BEFORE loading the dedupe store (M3).
  * - NO tmux typing delivery path (removed in F1). Supports ONLY native `claude-channel`
- *   (authenticated Unix socket to verified restricted trial bundle, zero permission relay)
- *   and `codex-queue` (`codex queue --thread`, never `--resume`).
- * - On EVERY connect: buffers incoming WS events, runs ONE bounded paginated catch-up
- *   reconcile pass (reporting overflow explicitly rather than silently truncating),
+ *   (per-launch mutual-HMAC + `/proc` lineage binding, zero permission relay) and `codex-queue`.
+ * - On EVERY connect: buffers incoming WS events, runs ONE bounded paginated freshness-window
+ *   catch-up reconcile pass (retrying transient `whoami`/reconcile errors with bounded backoff — M2),
  *   then drains buffered events through durable dedupe (`tenant + lane + messageId`).
+ * - Retries transient `getMessageMetadata` failures with bounded backoff (M1).
  * - Pre-delivery recheck: tenant, target lane, credential-proven allowed sender,
  *   messageType task/query, direct send (not broadcast/forwarded), fresh, and active.
  * - Marks `in_progress` durably BEFORE delivery; unclear/interrupted/crashed deliveries
  *   become `unclear` tombstones that are NEVER evicted and NEVER auto-resent.
  * - Tracks ring -> reply state on Hythe with paginated, credential-attributed proof;
- *   marks `no_reply` after `replyTimeoutMs` without resending.
+ *   marks `no_reply` after `replyTimeoutMs` without resending, while still accepting
+ *   valid late replies within `lateReplyWatchMs` (M4).
  * - Orderly `stop()` awaits in-flight delivery completion so persistence boundaries finish cleanly.
  */
 export class DirectDoorbellService {
   private readonly cfg: DoorbellConfig;
   private readonly logger: StructuredLogger;
-  private readonly dedupe: DurableDedupeStore;
+  private readonly instanceLock: ServiceInstanceLock;
+  private dedupe: DurableDedupeStore | null = null;
   private readonly rateLimiter: LaneRateLimiter;
   private readonly httpClient: HytheHttpClient;
   private readonly nowFn: () => number;
@@ -72,117 +85,143 @@ export class DirectDoorbellService {
     this.logger = logger ?? new StructuredLogger({ logFile: cfg.logFile });
     this.nowFn = hooks?.nowFn ?? (() => Date.now());
     this.hooks = hooks ?? {};
-    this.dedupe = new DurableDedupeStore(cfg.dedupeFile, {
-      protectedFreshnessMs: cfg.maxMessageAgeMs + cfg.maxFutureSkewMs,
-      maxEntries: cfg.dedupeMaxEntries,
-    });
+    this.instanceLock = new ServiceInstanceLock(cfg.dedupeFile);
     this.rateLimiter = new LaneRateLimiter(cfg.maxRingsPerHourPerLane, cfg.rateLimitWindowMs);
     this.httpClient = new HytheHttpClient(cfg.hytheHttpUrl, cfg.httpTimeoutMs);
   }
 
+  private getDedupe(): DurableDedupeStore {
+    if (!this.dedupe) {
+      throw new Error('Doorbell service dedupe store accessed before start()');
+    }
+    return this.dedupe;
+  }
+
   public start(): void {
     if (this.started) return;
-    this.started = true;
-    this.stopped = false;
 
-    this.apiKey = readProtectedSecretFile(this.cfg.apiKeyFile, 'apiKeyFile');
-    const enabledLanes = this.cfg.lanes.filter((l) => l.enabled);
+    // M3: Acquire exclusive single-instance lock BEFORE loading DurableDedupeStore!
+    this.instanceLock.acquire();
 
-    for (const lane of enabledLanes) {
-      // Fail closed at startup if a restricted trial lane's bundle or supervisor binding path is invalid (N1).
-      if (lane.deliveryMode === 'claude-channel' || lane.enforcedReadAndReplyOnly) {
-        if (!lane.claudeChannel?.trialBundle || !lane.claudeChannel?.bindingRecordFile) {
-          throw new Error(
-            `Refusing to start restricted lane ${lane.agentId}: missing claudeChannel bindingRecordFile or trialBundle`,
+    try {
+      this.dedupe = new DurableDedupeStore(this.cfg.dedupeFile, {
+        protectedFreshnessMs: this.cfg.maxMessageAgeMs + this.cfg.maxFutureSkewMs,
+        maxEntries: this.cfg.dedupeMaxEntries,
+      });
+
+      this.apiKey = readProtectedSecretFile(this.cfg.apiKeyFile, 'apiKeyFile');
+      const enabledLanes = this.cfg.lanes.filter((l) => l.enabled);
+
+      for (const lane of enabledLanes) {
+        // Fail closed at startup if a restricted trial lane's bundle or supervisor binding path is invalid (N1).
+        if (lane.deliveryMode === 'claude-channel' || lane.enforcedReadAndReplyOnly) {
+          if (!lane.claudeChannel?.trialBundle || !lane.claudeChannel?.bindingRecordFile) {
+            throw new Error(
+              `Refusing to start restricted lane ${lane.agentId}: missing claudeChannel bindingRecordFile or trialBundle`,
+            );
+          }
+          const bundleCheck = loadAndVerifyTrialLaneBundle(
+            lane.claudeChannel.trialBundle,
+            lane.agentId,
           );
+          if (!bundleCheck.valid) {
+            throw new Error(
+              `Refusing to start restricted lane ${lane.agentId}: ${bundleCheck.errors.join('; ')}`,
+            );
+          }
         }
-        const bundleCheck = loadAndVerifyTrialLaneBundle(
-          lane.claudeChannel.trialBundle,
-          lane.agentId,
-        );
-        if (!bundleCheck.valid) {
-          throw new Error(
-            `Refusing to start restricted lane ${lane.agentId}: ${bundleCheck.errors.join('; ')}`,
-          );
-        }
+
+        const agentKey = lane.agentKeyFile
+          ? readProtectedSecretFile(lane.agentKeyFile, `lane(${lane.agentId}).agentKeyFile`)
+          : undefined;
+        const auth: HytheHttpAuth = {
+          apiKey: this.apiKey,
+          agentId: lane.agentId,
+          agentKey,
+        };
+        const adapter = createDeliveryAdapter(lane);
+
+        const hub = new LaneHubClient({
+          wsUrl: this.cfg.messageHubWsUrl,
+          laneId: lane.agentId,
+          apiKey: this.apiKey,
+          agentKey,
+          heartbeatIntervalMs: this.cfg.heartbeatIntervalMs,
+          heartbeatAckTimeoutMs: this.cfg.heartbeatAckTimeoutMs,
+          sleepJumpThresholdMs: this.cfg.sleepJumpThresholdMs,
+          reconnectBaseMs: this.cfg.reconnectBaseMs,
+          reconnectMaxMs: this.cfg.reconnectMaxMs,
+          logger: this.logger,
+          nowFn: this.nowFn,
+          onMessageNew: (event) => {
+            this.onWsMessageNew(lane.agentId, event);
+          },
+          onRegistered: ({ isReconnect }) => {
+            void this.reconcileOnConnect(lane.agentId, isReconnect, 1);
+          },
+        });
+
+        this.runtimes.set(lane.agentId, {
+          lane,
+          auth,
+          adapter,
+          hub,
+          verifiedTenantId: null,
+          reconciling: true, // buffer any event arriving before initial reconcile finishes
+          reconcileRetryTimer: null,
+          bufferedEvents: [],
+          pending: [],
+          inFlightIds: new Set(),
+          metadataRetries: new Map(),
+          processing: false,
+          processingPromise: null,
+          pollTimer: null,
+        });
       }
 
-      const agentKey = lane.agentKeyFile
-        ? readProtectedSecretFile(lane.agentKeyFile, `lane(${lane.agentId}).agentKeyFile`)
-        : undefined;
-      const auth: HytheHttpAuth = {
-        apiKey: this.apiKey,
-        agentId: lane.agentId,
-        agentKey,
-      };
-      const adapter = createDeliveryAdapter(lane);
+      this.started = true;
+      this.stopped = false;
 
-      const hub = new LaneHubClient({
-        wsUrl: this.cfg.messageHubWsUrl,
-        laneId: lane.agentId,
-        apiKey: this.apiKey,
-        agentKey,
-        heartbeatIntervalMs: this.cfg.heartbeatIntervalMs,
-        heartbeatAckTimeoutMs: this.cfg.heartbeatAckTimeoutMs,
-        sleepJumpThresholdMs: this.cfg.sleepJumpThresholdMs,
-        reconnectBaseMs: this.cfg.reconnectBaseMs,
-        reconnectMaxMs: this.cfg.reconnectMaxMs,
-        logger: this.logger,
-        nowFn: this.nowFn,
-        onMessageNew: (event) => {
-          this.onWsMessageNew(lane.agentId, event);
-        },
-        onRegistered: ({ isReconnect }) => {
-          void this.reconcileOnConnect(lane.agentId, isReconnect);
-        },
+      const promoted = this.dedupe.getUnclearPromotedOnLoad();
+      if (promoted > 0) {
+        this.logger.warn('dedupe_in_progress_promoted_unclear', { unclearPromoted: promoted });
+      }
+
+      const watchable = this.dedupe.listWatchableForReply(
+        this.nowFn(),
+        this.cfg.lateReplyWatchMs,
+      );
+      this.logger.info('doorbell_started', {
+        tenantId: this.cfg.tenantId,
+        enabledLanes: enabledLanes.map((l) => l.agentId),
+        dedupeCount: this.dedupe.size(),
+        awaitingReplyCount: watchable.length,
+        offSwitchFile: this.cfg.offSwitchFile,
       });
 
-      this.runtimes.set(lane.agentId, {
-        lane,
-        auth,
-        adapter,
-        hub,
-        verifiedTenantId: null,
-        reconciling: true, // buffer any event arriving before initial reconcile finishes
-        bufferedEvents: [],
-        pending: [],
-        inFlightIds: new Set(),
-        processing: false,
-        processingPromise: null,
-        pollTimer: null,
-      });
-    }
+      if (watchable.length > 0) {
+        this.ensureReplyWatcher();
+      }
 
-    const promoted = this.dedupe.getUnclearPromotedOnLoad();
-    if (promoted > 0) {
-      this.logger.warn('dedupe_in_progress_promoted_unclear', { unclearPromoted: promoted });
-    }
-
-    const awaiting = this.dedupe.listAwaitingReply();
-    this.logger.info('doorbell_started', {
-      tenantId: this.cfg.tenantId,
-      enabledLanes: enabledLanes.map((l) => l.agentId),
-      dedupeCount: this.dedupe.size(),
-      awaitingReplyCount: awaiting.length,
-      offSwitchFile: this.cfg.offSwitchFile,
-    });
-
-    if (awaiting.length > 0) {
-      this.ensureReplyWatcher();
-    }
-
-    for (const rt of this.runtimes.values()) {
-      rt.hub.start();
+      for (const rt of this.runtimes.values()) {
+        rt.hub.start();
+      }
+    } catch (err) {
+      this.runtimes.clear();
+      this.dedupe = null;
+      this.instanceLock.release();
+      throw err;
     }
   }
 
   /**
-   * Orderly shutdown (F4): stops accepting new events/polls, closes WebSockets,
-   * and awaits any currently in-flight delivery or reply check so durable state
-   * persistence completes cleanly. (Process-crash recovery is tested separately via SIGKILL.)
+   * Orderly shutdown (F4 + M3): stops accepting new events/polls, closes WebSockets,
+   * clears retry timers, awaits any currently in-flight delivery or reply check so durable
+   * state persistence completes cleanly, and releases the single-instance lock.
    */
   public async stop(): Promise<void> {
     this.stopped = true;
+    this.started = false;
     if (this.replyWatcherTimer) {
       clearInterval(this.replyWatcherTimer);
       this.replyWatcherTimer = null;
@@ -193,7 +232,14 @@ export class DirectDoorbellService {
         clearTimeout(rt.pollTimer);
         rt.pollTimer = null;
       }
-      // Keep only the head item if currently being processed; clear queued unstarted items.
+      if (rt.reconcileRetryTimer) {
+        clearTimeout(rt.reconcileRetryTimer);
+        rt.reconcileRetryTimer = null;
+      }
+      for (const retry of rt.metadataRetries.values()) {
+        if (retry.timer) clearTimeout(retry.timer);
+      }
+      rt.metadataRetries.clear();
       if (rt.processing && rt.pending.length > 1) {
         rt.pending.splice(1);
       } else if (!rt.processing) {
@@ -218,6 +264,7 @@ export class DirectDoorbellService {
       rt.pending.length = 0;
       rt.inFlightIds.clear();
     }
+    this.instanceLock.release();
     this.logger.info('doorbell_stopped');
   }
 
@@ -238,7 +285,7 @@ export class DirectDoorbellService {
   }
 
   public getDedupeRecord(laneId: string, messageId: string) {
-    return this.dedupe.get(this.cfg.tenantId, laneId, messageId);
+    return this.dedupe?.get(this.cfg.tenantId, laneId, messageId);
   }
 
   /** Exposed for sleep/clock-jump isolated tests. */
@@ -268,15 +315,27 @@ export class DirectDoorbellService {
    * On EVERY connect (initial + reconnect):
    * 1. Keep `reconciling = true` so incoming WS events buffer cleanly.
    * 2. Verify tenant identity via `/agent/whoami` (when agent key configured).
-   * 3. Run ONE bounded paginated catch-up reconciliation pass (`markAsRead: false`,
-   *    reporting `connect_reconcile_overflow` explicitly if `hasMore` hits `maxReconcilePages`).
-   * 4. Drain buffered WS events through durable dedupe.
+   * 3. Run ONE bounded paginated freshness-window reconciliation pass (`unreadOnly: false`,
+   *    `since = now - maxMessageAgeMs`, `markAsRead: false`, reporting `connect_reconcile_overflow`
+   *    explicitly if `hasMore` hits `maxReconcilePages`).
+   * 4. On transient `whoami` or reconcile error, retry with bounded backoff while connected (M2).
+   * 5. Drain buffered WS events through durable dedupe.
    */
-  private async reconcileOnConnect(laneId: string, isReconnect: boolean): Promise<void> {
+  private async reconcileOnConnect(
+    laneId: string,
+    isReconnect: boolean,
+    attempt: number = 1,
+  ): Promise<void> {
     const rt = this.runtimes.get(laneId);
     if (!rt || this.stopped) return;
 
+    if (rt.reconcileRetryTimer) {
+      clearTimeout(rt.reconcileRetryTimer);
+      rt.reconcileRetryTimer = null;
+    }
+
     rt.reconciling = true;
+    let shouldRetry = false;
     try {
       if (rt.auth.agentKey) {
         try {
@@ -287,14 +346,19 @@ export class DirectDoorbellService {
         } catch (err) {
           this.logger.warn('whoami_failed', {
             laneId,
+            attempt,
             error: err instanceof Error ? err.message : 'whoami_error',
           });
+          throw err;
         }
       }
 
+      const sinceIso = new Date(this.nowFn() - this.cfg.maxMessageAgeMs).toISOString();
       const reconcile = await this.httpClient.listUnreadMessageIds(rt.auth, {
         maxPages: this.cfg.maxReconcilePages,
         pageSize: 20,
+        sinceIso,
+        unreadOnly: false,
       });
       this.logger.info('connect_reconcile_inbox_read', {
         laneId,
@@ -302,6 +366,7 @@ export class DirectDoorbellService {
         pagesFetched: reconcile.pagesFetched,
         truncated: reconcile.truncated,
         totalReported: reconcile.totalReported ?? undefined,
+        attempt,
         detail: isReconnect ? 'reconnect' : 'initial',
       });
       if (reconcile.truncated) {
@@ -321,19 +386,47 @@ export class DirectDoorbellService {
     } catch (err) {
       this.logger.warn('connect_reconcile_failed', {
         laneId,
+        attempt,
         error: err instanceof Error ? err.message : 'reconcile_error',
       });
-    } finally {
-      rt.reconciling = false;
-      const buffered = rt.bufferedEvents.splice(0, rt.bufferedEvents.length);
-      if (buffered.length > 0 && !this.stopped) {
-        this.logger.info('connect_reconcile_draining_buffer', {
+      if (!this.stopped && rt.hub.isRegistered() && attempt <= this.cfg.maxReconcileRetries) {
+        shouldRetry = true;
+        const delayMs = Math.min(
+          this.cfg.reconcileRetryBaseMs * 2 ** (attempt - 1),
+          this.cfg.reconcileRetryMaxMs,
+        );
+        this.logger.info('connect_reconcile_retry_scheduled', {
           laneId,
-          bufferedCount: buffered.length,
+          attempt: attempt + 1,
+          delayMs,
         });
-        for (const ev of buffered) {
-          if (this.stopped) break;
-          await this.handleIncomingMessageId(laneId, ev.messageId, ev.tenantId, 'buffered');
+        rt.reconcileRetryTimer = setTimeout(() => {
+          rt.reconcileRetryTimer = null;
+          if (!this.stopped && rt.hub.isRegistered()) {
+            void this.reconcileOnConnect(laneId, isReconnect, attempt + 1);
+          }
+        }, delayMs);
+        rt.reconcileRetryTimer.unref?.();
+      } else if (!this.stopped && attempt > this.cfg.maxReconcileRetries) {
+        this.logger.error('connect_reconcile_gave_up', {
+          laneId,
+          attempt,
+          reason: 'max_reconcile_retries_exceeded',
+        });
+      }
+    } finally {
+      if (!shouldRetry) {
+        rt.reconciling = false;
+        const buffered = rt.bufferedEvents.splice(0, rt.bufferedEvents.length);
+        if (buffered.length > 0 && !this.stopped) {
+          this.logger.info('connect_reconcile_draining_buffer', {
+            laneId,
+            bufferedCount: buffered.length,
+          });
+          for (const ev of buffered) {
+            if (this.stopped) break;
+            await this.handleIncomingMessageId(laneId, ev.messageId, ev.tenantId, 'buffered');
+          }
         }
       }
     }
@@ -344,12 +437,16 @@ export class DirectDoorbellService {
     messageId: string,
     eventTenantId: string | null,
     source: 'ws' | 'catchup' | 'buffered',
+    isMetadataRetry: boolean = false,
   ): Promise<void> {
     const rt = this.runtimes.get(laneId);
     if (!rt || this.stopped) return;
 
-    const existing = this.dedupe.get(this.cfg.tenantId, laneId, messageId);
+    const dedupe = this.getDedupe();
+    const existing = dedupe.get(this.cfg.tenantId, laneId, messageId);
     if (existing) {
+      this.clearMetadataRetry(rt, messageId);
+      rt.inFlightIds.delete(messageId);
       this.logger.info('ring_deduped', {
         tenantId: this.cfg.tenantId,
         laneId,
@@ -361,7 +458,7 @@ export class DirectDoorbellService {
       return;
     }
 
-    if (rt.inFlightIds.has(messageId)) {
+    if (!isMetadataRetry && rt.inFlightIds.has(messageId)) {
       this.logger.info('ring_deduped', {
         tenantId: this.cfg.tenantId,
         laneId,
@@ -376,6 +473,8 @@ export class DirectDoorbellService {
     try {
       const tenantHint = eventTenantId ?? rt.verifiedTenantId;
       const meta = await this.httpClient.getMessageMetadata(rt.auth, messageId, tenantHint);
+      this.clearMetadataRetry(rt, messageId);
+
       if (!meta) {
         rt.inFlightIds.delete(messageId);
         this.logger.warn('ring_rejected', {
@@ -428,13 +527,64 @@ export class DirectDoorbellService {
 
       this.kickLaneQueue(rt);
     } catch (err) {
-      rt.inFlightIds.delete(messageId);
+      // M1: Retain messageId and retry with bounded backoff until delivered, rejected by gate,
+      // too old, or maxMetadataFetchRetries exhausted (logging `ring_metadata_fetch_gave_up`).
+      const now = this.nowFn();
+      const prev = rt.metadataRetries.get(messageId);
+      const attempts = (prev?.attempts ?? 0) + 1;
+      const firstSeenAt = prev?.firstSeenAt ?? now;
+
       this.logger.warn('ring_metadata_fetch_failed', {
         laneId,
         messageId,
         source,
+        attempt: attempts,
         error: err instanceof Error ? err.message : 'fetch_error',
       });
+
+      const expired = now - firstSeenAt > this.cfg.maxMessageAgeMs;
+      if (this.stopped || expired || attempts > this.cfg.maxMetadataFetchRetries) {
+        this.clearMetadataRetry(rt, messageId);
+        rt.inFlightIds.delete(messageId);
+        this.logger.error('ring_metadata_fetch_gave_up', {
+          laneId,
+          messageId,
+          source,
+          attempt: attempts,
+          reason: expired ? 'metadata_retry_expired' : 'max_metadata_retries_exceeded',
+        });
+        return;
+      }
+
+      const delayMs = Math.min(
+        this.cfg.metadataRetryBaseMs * 2 ** (attempts - 1),
+        this.cfg.metadataRetryMaxMs,
+      );
+      if (prev?.timer) clearTimeout(prev.timer);
+      const timer = setTimeout(() => {
+        const cur = rt.metadataRetries.get(messageId);
+        if (cur) cur.timer = null;
+        if (!this.stopped) {
+          void this.handleIncomingMessageId(laneId, messageId, eventTenantId, source, true);
+        }
+      }, delayMs);
+      timer.unref?.();
+
+      rt.metadataRetries.set(messageId, {
+        attempts,
+        firstSeenAt,
+        eventTenantId,
+        source,
+        timer,
+      });
+    }
+  }
+
+  private clearMetadataRetry(rt: LaneRuntime, messageId: string): void {
+    const existing = rt.metadataRetries.get(messageId);
+    if (existing) {
+      if (existing.timer) clearTimeout(existing.timer);
+      rt.metadataRetries.delete(messageId);
     }
   }
 
@@ -449,7 +599,7 @@ export class DirectDoorbellService {
   }
 
   private maybeLogDedupeCapacityOverflow(): void {
-    const protectedCount = this.dedupe.getLastCapacityOverflowProtected();
+    const protectedCount = this.getDedupe().getLastCapacityOverflowProtected();
     if (protectedCount > 0) {
       this.logger.warn('dedupe_capacity_protected', {
         protectedCount,
@@ -462,13 +612,14 @@ export class DirectDoorbellService {
   private async processLaneQueue(rt: LaneRuntime): Promise<void> {
     if (rt.processing || this.stopped) return;
     rt.processing = true;
+    const dedupe = this.getDedupe();
     try {
       while (!this.stopped && rt.pending.length > 0) {
         const ring = rt.pending[0];
         const now = this.nowFn();
 
         // Dedupe re-check (including unclear — NEVER resend)
-        const existing = this.dedupe.get(ring.tenantId, rt.lane.agentId, ring.messageId);
+        const existing = dedupe.get(ring.tenantId, rt.lane.agentId, ring.messageId);
         if (existing) {
           rt.pending.shift();
           rt.inFlightIds.delete(ring.messageId);
@@ -606,7 +757,7 @@ export class DirectDoorbellService {
         // Persist `in_progress` durably BEFORE executing delivery so any crash/interruption
         // becomes `unclear` and is NEVER resent automatically.
         const dedupeKey = makeDedupeKey(ring.tenantId, rt.lane.agentId, ring.messageId);
-        this.dedupe.markInProgress(
+        dedupe.markInProgress(
           ring.tenantId,
           rt.lane.agentId,
           ring.messageId,
@@ -629,7 +780,7 @@ export class DirectDoorbellService {
 
         if (outcome.status === 'delivered') {
           const deliveredAt = this.nowFn();
-          this.dedupe.markAwaitingReply(
+          dedupe.markAwaitingReply(
             ring.tenantId,
             rt.lane.agentId,
             ring.messageId,
@@ -664,7 +815,7 @@ export class DirectDoorbellService {
             await new Promise<void>((resolve) => setTimeout(resolve, this.cfg.postDeliverDelayMs));
           }
         } else if (outcome.status === 'unclear') {
-          this.dedupe.markUnclear(
+          dedupe.markUnclear(
             ring.tenantId,
             rt.lane.agentId,
             ring.messageId,
@@ -683,7 +834,7 @@ export class DirectDoorbellService {
             detail: outcome.detail,
           });
         } else if (outcome.status === 'refuse') {
-          this.dedupe.markUnclear(
+          dedupe.markUnclear(
             ring.tenantId,
             rt.lane.agentId,
             ring.messageId,
@@ -741,9 +892,11 @@ export class DirectDoorbellService {
   private async pollAwaitingReplies(): Promise<void> {
     if (this.stopped || this.replyCheckInFlight) return;
     this.replyCheckInFlight = true;
+    const dedupe = this.getDedupe();
     try {
-      const awaiting = this.dedupe.listAwaitingReply();
-      if (awaiting.length === 0) {
+      const now = this.nowFn();
+      const watchable = dedupe.listWatchableForReply(now, this.cfg.lateReplyWatchMs);
+      if (watchable.length === 0) {
         if (this.replyWatcherTimer) {
           clearInterval(this.replyWatcherTimer);
           this.replyWatcherTimer = null;
@@ -751,8 +904,7 @@ export class DirectDoorbellService {
         return;
       }
 
-      const now = this.nowFn();
-      for (const rec of awaiting) {
+      for (const rec of watchable) {
         if (this.stopped) break;
         const sinceIso = new Date((rec.deliveredAt ?? rec.updatedAt) - 5_000).toISOString();
         try {
@@ -765,14 +917,15 @@ export class DirectDoorbellService {
             { maxPages: this.cfg.maxReplySearchPages },
           );
           if (check.replied && check.replyMessageId) {
-            this.dedupe.markReplied(
+            const wasNoReply = rec.status === 'no_reply';
+            dedupe.markReplied(
               rec.tenantId,
               rec.laneId,
               rec.messageId,
               check.replyMessageId,
               this.nowFn(),
             );
-            this.logger.info('ring_reply_confirmed', {
+            this.logger.info(wasNoReply ? 'ring_late_reply_confirmed' : 'ring_reply_confirmed', {
               tenantId: rec.tenantId,
               laneId: rec.laneId,
               messageId: rec.messageId,
@@ -800,10 +953,10 @@ export class DirectDoorbellService {
           });
         }
 
-        // Reply timeout -> mark `no_reply` WITHOUT resending.
+        // Reply timeout -> mark `no_reply` WITHOUT resending (still watches for late replies up to `lateReplyWatchMs` — M4).
         const deliveredAt = rec.deliveredAt ?? rec.updatedAt;
-        if (now - deliveredAt >= this.cfg.replyTimeoutMs) {
-          this.dedupe.markNoReply(rec.tenantId, rec.laneId, rec.messageId, now);
+        if (rec.status === 'awaiting_reply' && now - deliveredAt >= this.cfg.replyTimeoutMs) {
+          dedupe.markNoReply(rec.tenantId, rec.laneId, rec.messageId, now);
           this.logger.warn('ring_no_reply', {
             tenantId: rec.tenantId,
             laneId: rec.laneId,
@@ -815,7 +968,10 @@ export class DirectDoorbellService {
         }
       }
 
-      if (this.dedupe.listAwaitingReply().length === 0 && this.replyWatcherTimer) {
+      if (
+        dedupe.listWatchableForReply(this.nowFn(), this.cfg.lateReplyWatchMs).length === 0 &&
+        this.replyWatcherTimer
+      ) {
         clearInterval(this.replyWatcherTimer);
         this.replyWatcherTimer = null;
       }

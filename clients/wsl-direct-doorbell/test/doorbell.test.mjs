@@ -41,11 +41,14 @@ import {
   normalizeConfig,
 } from '../dist/config.js';
 import { DurableDedupeStore } from '../dist/dedupe.js';
+import { ClaudeChannelAdapter } from '../dist/delivery.js';
 import { DirectDoorbellService } from '../dist/doorbell-service.js';
 import {
   computeChannelRequestHmac,
   computeChannelResponseHmac,
   readLaunchBindingRecord,
+  readProcInfo,
+  verifyRestrictedSessionProcess,
   writeLaunchBindingRecordAtomic,
 } from '../dist/launch-binding.js';
 import { StructuredLogger } from '../dist/logger.js';
@@ -370,6 +373,9 @@ async function main() {
     mock.dropHeartbeatAckForLanes.clear();
     mock.reconcileDelayMs = 0;
     mock.onGetAiMessagesHook = null;
+    mock.failNextGetMessageDetailCount = 0;
+    mock.failNextReconcileCount = 0;
+    mock.failNextWhoAmICount = 0;
 
     try {
       await fn({ caseDir, caseLogs, logger });
@@ -409,7 +415,14 @@ async function main() {
       postDeliverDelayMs: 40,
       httpTimeoutMs: 4_000,
       replyTimeoutMs: 800,
+      lateReplyWatchMs: 10_000,
       replyPollIntervalMs: 50,
+      maxMetadataFetchRetries: 4,
+      metadataRetryBaseMs: 40,
+      metadataRetryMaxMs: 200,
+      maxReconcileRetries: 4,
+      reconcileRetryBaseMs: 40,
+      reconcileRetryMaxMs: 200,
       maxReconcilePages: 10,
       maxReplySearchPages: 10,
       dedupeMaxEntries: 10_000,
@@ -868,7 +881,8 @@ async function main() {
         mock.reconcileDelayMs = 150;
         let injectedDuringReconcile = false;
         mock.onGetAiMessagesHook = (args) => {
-          if (args.unreadOnly === true && !injectedDuringReconcile) {
+          const isCatchup = !args.from && (args.unreadOnly === true || Boolean(args.since));
+          if (isCatchup && !injectedDuringReconcile) {
             injectedDuringReconcile = true;
             setTimeout(() => {
               mock.addMessage({
@@ -2049,9 +2063,7 @@ async function main() {
         if (fs.existsSync(rogueSock)) fs.unlinkSync(rogueSock);
       }
 
-      // 26c. Genuine `claude-channel-server.js` spawned under an UNRESTRICTED parent (current test process!)
-      // MUST refuse to start because parent lineage / cmdline check fails!
-      const unauthSock = path.join(caseDir, 'unauth.sock');
+      // 26c-1 (D1): Lineage failure ONLY (all unrelated fields consistent: same socketPath, bundle, agentId).
       const unauthProc = spawn(
         process.execPath,
         [
@@ -2059,7 +2071,7 @@ async function main() {
           '--agent-id',
           'doorbell-trial-claude',
           '--socket',
-          unauthSock,
+          ch.socketPath,
           '--binding-record-file',
           ch.bindingRecordFile,
           '--settings-file',
@@ -2069,14 +2081,87 @@ async function main() {
           '--launch-script-file',
           ch.trialBundle.launchScriptFile,
         ],
-        { stdio: ['pipe', 'pipe', 'pipe'] },
+        {
+          stdio: ['pipe', 'pipe', 'pipe'],
+          env: { ...process.env, HYTHE_CHANNEL_BINDING_WAIT_MS: '200' },
+        },
       );
       let unauthErr = '';
       unauthProc.stderr.on('data', (c) => (unauthErr += c.toString('utf8')));
       const unauthExit = await new Promise((resolve) => unauthProc.once('exit', (code) => resolve(code)));
-      assert.notEqual(unauthExit, 0, 'Channel server spawned by unrestricted host MUST refuse to start');
-      assert.match(unauthErr, /lineage|binding record/i);
-      assert.equal(fs.existsSync(unauthSock), false);
+      assert.notEqual(unauthExit, 0, 'Channel server spawned by unrelated parent MUST refuse to start');
+      assert.match(unauthErr, /parent lineage verification failed/i);
+
+      // 26c-2 (D1): Restricted-argv failure ONLY (lineage PASSES because THIS test process IS the recorded sessionPid/startTimeTicks,
+      // same socketPath/bundle/agentId, but this process's /proc/self/cmdline lacks --restricted!).
+      const selfProc = readProcInfo(process.pid);
+      assert.ok(selfProc);
+      const badArgvSock = path.join(caseDir, 'bad-argv.sock');
+      const badArgvRec = path.join(caseDir, 'bad-argv.launch.json');
+      writeLaunchBindingRecordAtomic(badArgvRec, {
+        ...ch.record,
+        socketPath: badArgvSock,
+        sessionPid: process.pid,
+        sessionStartTimeTicks: selfProc.startTimeTicks,
+        expectedSessionExe: process.execPath,
+      });
+      const badArgvProc = spawn(
+        process.execPath,
+        [
+          CHANNEL_SERVER_DIST,
+          '--agent-id',
+          'doorbell-trial-claude',
+          '--socket',
+          badArgvSock,
+          '--binding-record-file',
+          badArgvRec,
+          '--settings-file',
+          ch.trialBundle.settingsFile,
+          '--mcp-config-file',
+          ch.trialBundle.mcpConfigFile,
+          '--launch-script-file',
+          ch.trialBundle.launchScriptFile,
+        ],
+        {
+          stdio: ['pipe', 'pipe', 'pipe'],
+          env: { ...process.env, HYTHE_CHANNEL_BINDING_WAIT_MS: '200' },
+        },
+      );
+      let badArgvErr = '';
+      badArgvProc.stderr.on('data', (c) => (badArgvErr += c.toString('utf8')));
+      const badArgvExit = await new Promise((resolve) => badArgvProc.once('exit', (code) => resolve(code)));
+      assert.notEqual(badArgvExit, 0);
+      assert.match(badArgvErr, /restricted session check failed.*session_cmdline_not_restricted/i);
+
+      // 26c-3 (D1): Socket-path mismatch ONLY (distinct error reason asserted separately).
+      const wrongSock = path.join(caseDir, 'wrong-path.sock');
+      const wrongSockProc = spawn(
+        process.execPath,
+        [
+          CHANNEL_SERVER_DIST,
+          '--agent-id',
+          'doorbell-trial-claude',
+          '--socket',
+          wrongSock,
+          '--binding-record-file',
+          ch.bindingRecordFile,
+          '--settings-file',
+          ch.trialBundle.settingsFile,
+          '--mcp-config-file',
+          ch.trialBundle.mcpConfigFile,
+          '--launch-script-file',
+          ch.trialBundle.launchScriptFile,
+        ],
+        {
+          stdio: ['pipe', 'pipe', 'pipe'],
+          env: { ...process.env, HYTHE_CHANNEL_BINDING_WAIT_MS: '200' },
+        },
+      );
+      let wrongSockErr = '';
+      wrongSockProc.stderr.on('data', (c) => (wrongSockErr += c.toString('utf8')));
+      const wrongSockExit = await new Promise((resolve) => wrongSockProc.once('exit', (code) => resolve(code)));
+      assert.notEqual(wrongSockExit, 0);
+      assert.match(wrongSockErr, /launch_binding_record_agent_bundle_or_socket_mismatch/i);
 
       // 26d. Stale bindingRecordFile with wrong sessionStartTimeTicks (PID reuse simulation) -> REJECTED!
       const staleRecFile = path.join(caseDir, 'stale.launch.json');
@@ -2267,6 +2352,7 @@ async function main() {
         });
         await srv.start();
         inp.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\\n');
+        await new Promise((r) => setTimeout(r, 30));
         inp.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\\n');
         process.on('SIGTERM', async () => { await srv.stop(); process.exit(0); });
         await new Promise(() => {});
@@ -2566,24 +2652,45 @@ async function main() {
           assert.ok(typeof r.json?.error === 'string');
         }
 
-        // 30b. Malformed MCP stdio frames (null, array batch, scalar, invalid JSON, non-string method, scalar params)
-        for (const badFrame of [
-          'null',
-          '[]',
-          '42',
-          '"hello"',
-          '{malformed',
-          JSON.stringify({ jsonrpc: '2.0', id: 91, method: 123 }),
-          JSON.stringify({ jsonrpc: '2.0', id: 92, method: 'ping', params: 'not-an-object' }),
-        ]) {
-          ch.sendHostCmd(`send_raw:${badFrame}`);
+        // 30b (D5): Malformed MCP stdio frames — assert EACH frame gets its own bounded JSON-RPC error reply!
+        const beforeCount = ch.getMcpFrames().length;
+        const malformedMcpFrames = [
+          { raw: 'null', expectedCode: -32600, expectedId: null },
+          { raw: '[]', expectedCode: -32600, expectedId: null },
+          { raw: '42', expectedCode: -32600, expectedId: null },
+          { raw: '"hello"', expectedCode: -32600, expectedId: null },
+          { raw: '{malformed', expectedCode: -32700, expectedId: null },
+          { raw: JSON.stringify({ jsonrpc: '2.0', id: 91, method: 123 }), expectedCode: -32600, expectedId: 91 },
+          {
+            raw: JSON.stringify({ jsonrpc: '2.0', id: 92, method: 'ping', params: 'not-an-object' }),
+            expectedCode: -32602,
+            expectedId: 92,
+          },
+        ];
+        for (const item of malformedMcpFrames) {
+          ch.sendHostCmd(`send_raw:${item.raw}`);
         }
         // Send a valid ping right after all malformed MCP frames to prove the child is still healthy!
         ch.sendHostCmd(`send_raw:${JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'ping' })}`);
         assert.ok(
-          await waitFor(() => ch.getMcpFrames().some((f) => f.id === 99 && f.result !== undefined), 3000),
-          'Channel server must survive malformed MCP frames and still answer valid ping',
+          await waitFor(
+            () =>
+              ch.getMcpFrames().length >= beforeCount + malformedMcpFrames.length + 1 &&
+              ch.getMcpFrames().some((f) => f.id === 99 && f.result !== undefined),
+            3000,
+          ),
+          'Channel server must emit an individual bounded error reply for each malformed MCP frame and still answer ping',
         );
+        const addedFrames = ch.getMcpFrames().slice(beforeCount, beforeCount + malformedMcpFrames.length);
+        assert.equal(addedFrames.length, malformedMcpFrames.length);
+        for (let i = 0; i < malformedMcpFrames.length; i++) {
+          assert.equal(
+            addedFrames[i].error?.code,
+            malformedMcpFrames[i].expectedCode,
+            `Frame #${i} (${malformedMcpFrames[i].raw}) expected JSON-RPC error ${malformedMcpFrames[i].expectedCode}`,
+          );
+          assert.equal(addedFrames[i].id, malformedMcpFrames[i].expectedId);
+        }
 
         // 30c. Subsequent valid POST /ring must still succeed with 200!
         const okRes = await rawSignedSocketRequest({
@@ -2606,6 +2713,887 @@ async function main() {
       } finally {
         await ch.stop();
       }
+    });
+
+    // =========================================================================
+    // CASE 31 (R1): Transactional launcher rollback on write/fsync/rename/EISDIR failure
+    // =========================================================================
+    await runCase(31, 'R1 transactional launcher startup stops child and cleans temp files on failure', async ({ caseDir }) => {
+      const tpl = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'tpl'), waitReady: true });
+      await tpl.stop();
+
+      const failureModes = [
+        {
+          name: 'write_failure',
+          recordFile: path.join(caseDir, 'fail-write.launch.json'),
+          fsOps: {
+            writeFileSync: () => {
+              throw new Error('INJECTED_WRITE_FAILURE');
+            },
+          },
+          expectRe: /INJECTED_WRITE_FAILURE/,
+        },
+        {
+          name: 'fsync_failure',
+          recordFile: path.join(caseDir, 'fail-fsync.launch.json'),
+          fsOps: {
+            fsyncSync: () => {
+              throw new Error('INJECTED_FSYNC_FAILURE');
+            },
+          },
+          expectRe: /INJECTED_FSYNC_FAILURE/,
+        },
+        {
+          name: 'rename_failure',
+          recordFile: path.join(caseDir, 'fail-rename.launch.json'),
+          fsOps: {
+            renameSync: () => {
+              throw new Error('INJECTED_RENAME_FAILURE');
+            },
+          },
+          expectRe: /INJECTED_RENAME_FAILURE/,
+        },
+        {
+          name: 'eisdir_target',
+          recordFile: path.join(caseDir, 'dir-as-record.launch.json'),
+          setup: () => fs.mkdirSync(path.join(caseDir, 'dir-as-record.launch.json'), { mode: 0o700 }),
+          fsOps: {},
+          expectRe: /EISDIR|ENOTEMPTY|EEXIST/i,
+        },
+      ];
+
+      for (const fm of failureModes) {
+        if (fm.setup) fm.setup();
+        const subSock = path.join(caseDir, `${fm.name}.sock`);
+        let spawnedPid = null;
+        const launcher = new TrialLaneLauncher({
+          agentId: 'doorbell-trial-claude',
+          socketPath: subSock,
+          bindingRecordFile: fm.recordFile,
+          trialBundle: tpl.trialBundle,
+          sessionBin: process.execPath,
+          sessionPrefixArgs: [FAKE_CLAUDE_HOST_SCRIPT],
+          stdio: ['ignore', 'ignore', 'pipe'],
+          extraEnv: { FAKE_HOST_SKIP_CHANNEL: '1' },
+          beforePublishRecordHook: () => {
+            spawnedPid = launcher.getChild()?.pid ?? null;
+          },
+          recordWriteFsOps: fm.fsOps,
+        });
+
+        await assert.rejects(() => launcher.start(), fm.expectRe);
+        assert.ok(spawnedPid && spawnedPid > 0, `${fm.name}: child must have been spawned before failure`);
+        assert.equal(launcher.getChild(), null, `${fm.name}: child handle must be cleared`);
+        assert.equal(launcher.getRecord(), null, `${fm.name}: record must not be installed`);
+
+        // Confirm spawned child is genuinely DEAD & reaped (process.kill(pid, 0) throws ESRCH).
+        let alive = true;
+        try {
+          process.kill(spawnedPid, 0);
+        } catch (err) {
+          if (err && err.code === 'ESRCH') alive = false;
+        }
+        assert.equal(alive, false, `${fm.name}: spawned child PID ${spawnedPid} must be dead & reaped`);
+
+        // Confirm ZERO *.tmp.* secret temp files remain in caseDir!
+        const leftoverTmps = fs.readdirSync(caseDir).filter((n) => n.includes('.tmp.'));
+        assert.deepEqual(leftoverTmps, [], `${fm.name}: zero temp record files may remain`);
+      }
+    });
+
+    // =========================================================================
+    // CASE 32 (R2): Fast-host / slow-publication startup barrier + channel failure reporting
+    // =========================================================================
+    await runCase(32, 'R2 fast-host/slow-publish barrier ignores old record and fails closed on missing channel', async ({ caseDir }) => {
+      // 32a. Pre-seed an unrelated old record on disk, delay publication by 350ms, and start fast
+      // fake-claude-host (which has ZERO protective file wait and spawns claude-channel-server at t=0!).
+      const subDir = path.join(caseDir, 'slow-pub');
+      fs.mkdirSync(subDir, { recursive: true, mode: 0o700 });
+      const tpl = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'tpl'), waitReady: true });
+      await tpl.stop();
+
+      const sock = path.join(subDir, 'doorbell-trial-claude.sock');
+      const recFile = path.join(subDir, 'doorbell-trial-claude.launch.json');
+      const framesLog = path.join(subDir, 'frames.jsonl');
+      const mcpCopy = path.join(subDir, 'mcp-config.json');
+      const mcpObj = JSON.parse(fs.readFileSync(tpl.trialBundle.mcpConfigFile, 'utf8'));
+      mcpObj.mcpServers['hythe-doorbell-channel'].args = [
+        'node',
+        CHANNEL_SERVER_DIST,
+        '--agent-id',
+        'doorbell-trial-claude',
+        '--socket',
+        sock,
+        '--binding-record-file',
+        recFile,
+        '--settings-file',
+        tpl.trialBundle.settingsFile,
+        '--mcp-config-file',
+        mcpCopy,
+        '--launch-script-file',
+        tpl.trialBundle.launchScriptFile,
+      ];
+      fs.writeFileSync(mcpCopy, JSON.stringify(mcpObj, null, 2) + '\n', { mode: 0o600 });
+      const slowBundle = {
+        settingsFile: tpl.trialBundle.settingsFile,
+        mcpConfigFile: mcpCopy,
+        launchScriptFile: tpl.trialBundle.launchScriptFile,
+      };
+
+      // Write an unrelated stale record with a different launchId & dead PID BEFORE launching!
+      writeLaunchBindingRecordAtomic(recFile, {
+        ...tpl.record,
+        launchId: '00000000-0000-0000-0000-000000000000',
+        sessionPid: 999999999,
+        sessionStartTimeTicks: '1',
+        socketPath: sock,
+      });
+
+      const slowLauncher = new TrialLaneLauncher({
+        agentId: 'doorbell-trial-claude',
+        socketPath: sock,
+        bindingRecordFile: recFile,
+        trialBundle: slowBundle,
+        sessionBin: process.execPath,
+        sessionPrefixArgs: [FAKE_CLAUDE_HOST_SCRIPT],
+        stdio: ['ignore', 'ignore', 'pipe'],
+        extraEnv: { FAKE_HOST_FRAMES_LOG: framesLog, FAKE_HOST_HANDSHAKE: 'full' },
+        beforePublishRecordHook: async () => {
+          // Delay publication by 350ms AFTER fast host already spawned channel server!
+          await sleep(350);
+        },
+        waitForChannelEndpointMs: 4_000,
+      });
+
+      const rec = await slowLauncher.start();
+      try {
+        assert.notEqual(rec.launchId, '00000000-0000-0000-0000-000000000000');
+        const st = await rawSignedSocketRequest({
+          socketPath: sock,
+          method: 'GET',
+          urlPath: '/status',
+          sessionSecret: rec.sessionSecret,
+        });
+        assert.equal(st.statusCode, 200);
+        assert.equal(st.resAuthValid, true);
+        assert.equal(st.json.launchId, rec.launchId, 'Channel must bind ONLY to its own launchId');
+      } finally {
+        await slowLauncher.stop();
+      }
+
+      // 32b. If channel never starts (FAKE_HOST_SKIP_CHANNEL=1), launcher with waitForChannelEndpointMs
+      // MUST fail closed, stop/reap the session, and remove the binding record!
+      const failSock = path.join(subDir, 'fail-chan.sock');
+      const failRec = path.join(subDir, 'fail-chan.launch.json');
+      let failPid = null;
+      const failLauncher = new TrialLaneLauncher({
+        agentId: 'doorbell-trial-claude',
+        socketPath: failSock,
+        bindingRecordFile: failRec,
+        trialBundle: slowBundle,
+        sessionBin: process.execPath,
+        sessionPrefixArgs: [FAKE_CLAUDE_HOST_SCRIPT],
+        stdio: ['ignore', 'ignore', 'pipe'],
+        extraEnv: { FAKE_HOST_SKIP_CHANNEL: '1' },
+        beforePublishRecordHook: () => {
+          failPid = failLauncher.getChild()?.pid ?? null;
+        },
+        waitForChannelEndpointMs: 350,
+      });
+      await assert.rejects(() => failLauncher.start(), /Channel endpoint did not start/i);
+      assert.ok(failPid && failPid > 0);
+      let stillAlive = true;
+      try {
+        process.kill(failPid, 0);
+      } catch (err) {
+        if (err && err.code === 'ESRCH') stillAlive = false;
+      }
+      assert.equal(stillAlive, false, 'Unusable session without channel must be stopped & reaped');
+      assert.equal(fs.existsSync(failRec), false, 'Binding record must be removed when channel fails');
+    });
+
+    // =========================================================================
+    // CASE 33 (R3): Deterministic simultaneous concurrent stale-socket recovery
+    // =========================================================================
+    await runCase(33, 'R3 concurrent stale-socket recovery permits exactly one winner and preserves live endpoint', async ({ caseDir }) => {
+      const r3Host = path.join(caseDir, 'r3-host.mjs');
+      const r3Child = path.join(caseDir, 'r3-child.mjs');
+      const r3Result = path.join(caseDir, 'r3-result.json');
+
+      fs.writeFileSync(
+        r3Host,
+        `
+        import fs from 'node:fs';
+        import { spawn } from 'node:child_process';
+        const settingsFile = process.argv[process.argv.indexOf('--settings') + 1];
+        const mcpConfigFile = process.argv[process.argv.indexOf('--mcp-config') + 1];
+        const c = spawn(process.execPath, [${JSON.stringify(r3Child)}], {
+          stdio: 'inherit',
+          env: { ...process.env, R3_SETTINGS: settingsFile, R3_MCP: mcpConfigFile }
+        });
+        c.once('exit', (code) => process.exit(code ?? 0));
+        `,
+        'utf8',
+      );
+      fs.writeFileSync(
+        r3Child,
+        `
+        import assert from 'node:assert/strict';
+        import fs from 'node:fs';
+        import net from 'node:net';
+        import { PassThrough } from 'node:stream';
+        import { ClaudeChannelMcpServer } from ${JSON.stringify(CHANNEL_SERVER_DIST)};
+        const sock = process.env.HYTHE_CHANNEL_SOCKET;
+        const baseOpts = (delayMs) => ({
+          agentId: 'doorbell-trial-claude',
+          socketPath: sock,
+          bindingRecordFile: process.env.HYTHE_CHANNEL_BINDING_RECORD_FILE,
+          expectedLaunchId: process.env.HYTHE_LAUNCH_ID,
+          trialBundle: {
+            settingsFile: process.env.R3_SETTINGS,
+            mcpConfigFile: process.env.R3_MCP,
+            launchScriptFile: process.env.R3_LAUNCH,
+          },
+          input: new PassThrough(),
+          output: new PassThrough(),
+          afterLivenessProbeHook: delayMs ? () => new Promise((r) => setTimeout(r, delayMs)) : undefined,
+        });
+
+        // Create a real stale ECONNREFUSED socket at sock.
+        const dead = net.createServer();
+        await new Promise((r) => dead.listen(sock, r));
+        const tmp = sock + '.stale';
+        fs.renameSync(sock, tmp);
+        await new Promise((r) => dead.close(() => r()));
+        fs.renameSync(tmp, sock);
+        assert.ok(fs.lstatSync(sock).isSocket());
+
+        // Start TWO instances simultaneously on the same stale socket (one with 80ms post-probe delay)!
+        const s1 = new ClaudeChannelMcpServer(baseOpts(80));
+        const s2 = new ClaudeChannelMcpServer(baseOpts(80));
+        const [r1, r2] = await Promise.allSettled([s1.start(), s2.start()]);
+
+        const fulfilled = [r1, r2].filter((r) => r.status === 'fulfilled');
+        const rejected = [r1, r2].filter((r) => r.status === 'rejected');
+        assert.equal(fulfilled.length, 1, 'Exactly ONE concurrent stale-start instance may win');
+        assert.equal(rejected.length, 1, 'Exactly ONE concurrent stale-start instance must be refused');
+        assert.match(String(rejected[0].reason), /Refusing to replace live channel socket/i);
+
+        // Winner's socket must still exist and accept live connections!
+        assert.ok(fs.existsSync(sock) && fs.lstatSync(sock).isSocket());
+        const winnerInode = fs.lstatSync(sock).ino;
+        const connOk = await new Promise((resolve) => {
+          const c = net.createConnection({ path: sock });
+          c.once('connect', () => { c.destroy(); resolve(true); });
+          c.once('error', () => resolve(false));
+        });
+        assert.equal(connOk, true, 'Winning live endpoint must remain reachable');
+
+        // Loser stop() must NOT remove winner's socket; winner stop() removes its own socket.
+        const winner = r1.status === 'fulfilled' ? s1 : s2;
+        const loser = r1.status === 'fulfilled' ? s2 : s1;
+        await loser.stop();
+        assert.equal(fs.lstatSync(sock).ino, winnerInode);
+        await winner.stop();
+        assert.equal(fs.existsSync(sock), false);
+        fs.writeFileSync(${JSON.stringify(r3Result)}, JSON.stringify({ ok: true }), 'utf8');
+        `,
+        'utf8',
+      );
+
+      const tpl = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'tpl'), waitReady: true });
+      await tpl.stop();
+
+      const sock = path.join(caseDir, 'r3.sock');
+      const recFile = path.join(caseDir, 'r3.launch.json');
+      const launcher = new TrialLaneLauncher({
+        agentId: 'doorbell-trial-claude',
+        socketPath: sock,
+        bindingRecordFile: recFile,
+        trialBundle: tpl.trialBundle,
+        sessionBin: process.execPath,
+        sessionPrefixArgs: [r3Host],
+        stdio: ['ignore', 'ignore', 'pipe'],
+        extraEnv: { R3_LAUNCH: tpl.trialBundle.launchScriptFile },
+      });
+      await launcher.start();
+      try {
+        const done = await waitFor(() => fs.existsSync(r3Result), 5000);
+        assert.ok(done, 'R3 concurrent stale-start verification must complete cleanly');
+        assert.equal(JSON.parse(fs.readFileSync(r3Result, 'utf8')).ok, true);
+      } finally {
+        await launcher.stop();
+      }
+    });
+
+    // =========================================================================
+    // CASE 34 (R4): Unreadable /proc/<pid>/exe & unresolvable expected exe fail closed
+    // =========================================================================
+    await runCase(34, 'R4 unreadable /proc/<pid>/exe and unresolvable expected exe fail closed', async ({ caseDir }) => {
+      const ch = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'ch') });
+      try {
+        const realInfo = readProcInfo(ch.record.sessionPid);
+        assert.ok(realInfo, 'Live restricted fake host proc info must be readable');
+        assert.equal(verifyRestrictedSessionProcess(ch.record, process.execPath).ok, true);
+
+        // Negative 1: unreadable `/proc/<pid>/exe` (`exeRealpath: null`) MUST refuse!
+        const unreadableRes = verifyRestrictedSessionProcess(
+          ch.record,
+          process.execPath,
+          () => ({ ...realInfo, exeRealpath: null }),
+        );
+        assert.equal(unreadableRes.ok, false);
+        assert.equal(unreadableRes.reason, 'session_executable_unreadable');
+
+        // Negative 2: nonexistent expected executable override MUST return bounded refusal (not throw)!
+        const unresolvableRes = verifyRestrictedSessionProcess(
+          ch.record,
+          path.join(caseDir, 'definitely-does-not-exist-bin'),
+          () => realInfo,
+        );
+        assert.equal(unresolvableRes.ok, false);
+        assert.equal(unresolvableRes.reason, 'expected_executable_unresolvable');
+      } finally {
+        await ch.stop();
+      }
+    });
+
+    // =========================================================================
+    // CASE 35 (R5): Supervised ownership-verified rollback & dedupe preservation docs check
+    // =========================================================================
+    await runCase(35, 'R5 supervised ownership-verified rollback and dedupe retention guidance', async () => {
+      const readme = fs.readFileSync(path.join(ROOT_DIR, 'README.md'), 'utf8');
+      assert.ok(readme.includes('Ownership-verified graceful stop'), 'README must document ownership-verified graceful stop');
+      assert.ok(readme.includes('trial-launcher.js') && readme.includes('SIGTERM'), 'Rollback must verify trial-launcher.js and send SIGTERM');
+      assert.ok(readme.includes('PRESERVE it if the service may ever resume'), 'Rollback must warn about dedupe.json no-resend history');
+      assert.ok(!readme.includes('tmux -L devfleet kill-session -t doorbell-trial 2>/dev/null || true'), 'Blind generic tmux kill-session must be removed');
+    });
+
+    // =========================================================================
+    // CASE 36 (D2): Delivery enforces admitted launch identity & peer lineage continuity
+    // =========================================================================
+    await runCase(36, 'D2 delivery refuses changed launch identity or missing preflight admission', async ({ caseDir }) => {
+      const ch = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'ch') });
+      try {
+        const lane = makeTrialChannelLane(ch);
+        const adapter = new ClaudeChannelAdapter();
+        const line = buildCanonicalChannelRingLine('msg-d2-001', 'grok');
+
+        // 36a. deliver() without prior preflight() MUST refuse!
+        const noPreflight = await adapter.deliver(lane, line, {
+          tenantId: 'default',
+          messageId: 'msg-d2-001',
+          sender: 'grok',
+        });
+        assert.equal(noPreflight.status, 'refuse');
+        assert.equal(noPreflight.reason, 'delivery_without_admitted_preflight');
+
+        // 36b. preflight() admits launch #1, then bindingRecordFile mutates to a different launchId before deliver() -> MUST refuse!
+        assert.equal(await adapter.preflight(lane), null);
+        writeLaunchBindingRecordAtomic(ch.bindingRecordFile, {
+          ...ch.record,
+          launchId: crypto.randomUUID(),
+        });
+        const changedRes = await adapter.deliver(lane, line, {
+          tenantId: 'default',
+          messageId: 'msg-d2-001',
+          sender: 'grok',
+        });
+        assert.equal(changedRes.status, 'refuse');
+        assert.equal(changedRes.reason, 'launch_identity_changed_since_preflight');
+        assert.equal(ch.getChannelNotifications().length, 0);
+      } finally {
+        await ch.stop();
+      }
+    });
+
+    // =========================================================================
+    // CASE 37 (D3): Strict initialize write completion, invalid initialized-with-id, & EOF during pending ring write
+    // =========================================================================
+    await runCase(37, 'D3 initialize write timeout, invalid initialized-with-id, and EOF during pending ring write', async ({ caseDir }) => {
+      // 37a. `notifications/initialized` WITH an `id` MUST be rejected (-32600) and stay `initializing`!
+      const chInit = await createIsolatedTrialChannel({
+        dir: path.join(caseDir, 'ch-init'),
+        handshakeMode: 'init_only',
+        waitReady: false,
+      });
+      try {
+        assert.ok(await waitFor(() => chInit.getMcpFrames().some((f) => f.id === 1), 2000));
+        chInit.sendHostCmd(
+          `send_raw:${JSON.stringify({ jsonrpc: '2.0', id: 77, method: 'notifications/initialized' })}`,
+        );
+        assert.ok(
+          await waitFor(
+            () => chInit.getMcpFrames().some((f) => f.id === 77 && f.error?.code === -32600),
+            2000,
+          ),
+          'notifications/initialized with an id MUST return JSON-RPC -32600 error',
+        );
+        const st = await rawSignedSocketRequest({
+          socketPath: chInit.socketPath,
+          method: 'GET',
+          urlPath: '/status',
+          sessionSecret: chInit.record.sessionSecret,
+        });
+        assert.equal(st.json.mcpState, 'initializing', 'Invalid initialized-with-id must NOT enter ready');
+        assert.equal(st.json.mcpInitialized, false);
+      } finally {
+        await chInit.stop();
+      }
+
+      // 37b & 37c: (1) initialize response write timeout closes server (never left in `initializing`);
+      //            (2) stdin EOF arriving DURING a pending ring write returns 502 uncertain (NEVER delivered=true!).
+      const d3Host = path.join(caseDir, 'd3-host.mjs');
+      const d3Child = path.join(caseDir, 'd3-child.mjs');
+      const d3Result = path.join(caseDir, 'd3-result.json');
+      fs.writeFileSync(
+        d3Host,
+        `
+        import { spawn } from 'node:child_process';
+        const settingsFile = process.argv[process.argv.indexOf('--settings') + 1];
+        const mcpConfigFile = process.argv[process.argv.indexOf('--mcp-config') + 1];
+        const c = spawn(process.execPath, [${JSON.stringify(d3Child)}], {
+          stdio: 'inherit',
+          env: { ...process.env, D3_SETTINGS: settingsFile, D3_MCP: mcpConfigFile }
+        });
+        c.once('exit', (code) => process.exit(code ?? 0));
+        `,
+        'utf8',
+      );
+      fs.writeFileSync(
+        d3Child,
+        `
+        import assert from 'node:assert/strict';
+        import crypto from 'node:crypto';
+        import fs from 'node:fs';
+        import http from 'node:http';
+        import { PassThrough, Writable } from 'node:stream';
+        import { ClaudeChannelMcpServer } from ${JSON.stringify(CHANNEL_SERVER_DIST)};
+        import { computeChannelRequestHmac, readLaunchBindingRecord } from ${JSON.stringify(path.join(ROOT_DIR, 'dist/launch-binding.js'))};
+        const sock = process.env.HYTHE_CHANNEL_SOCKET;
+        const recPath = process.env.HYTHE_CHANNEL_BINDING_RECORD_FILE;
+        const bundle = {
+          settingsFile: process.env.D3_SETTINGS,
+          mcpConfigFile: process.env.D3_MCP,
+          launchScriptFile: process.env.D3_LAUNCH,
+        };
+
+        // Test 1: initialize write timeout -> must transition to closed and remove socket!
+        const inp1 = new PassThrough();
+        const stalledOut1 = new Writable({
+          highWaterMark: 16,
+          write(_c, _e, _cb) { /* never calls cb -> initialize response stalls & times out */ },
+        });
+        const srv1 = new ClaudeChannelMcpServer({
+          agentId: 'doorbell-trial-claude',
+          socketPath: sock,
+          bindingRecordFile: recPath,
+          expectedLaunchId: process.env.HYTHE_LAUNCH_ID,
+          trialBundle: bundle,
+          input: inp1,
+          output: stalledOut1,
+          writeTimeoutMs: 120,
+        });
+        await srv1.start();
+        inp1.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\\n');
+        await new Promise((r) => setTimeout(r, 260));
+        assert.equal(srv1.getMcpState(), 'closed', 'Failed initialize response write must close server');
+        assert.equal(fs.existsSync(sock), false, 'Closed server after initialize write timeout must unlink socket');
+
+        // Test 2: stdin EOF arriving DURING a pending ring write -> POST /ring MUST return 502 (NEVER delivered: true!)
+        const inp2 = new PassThrough();
+        let writeCount = 0;
+        let holdRingCb = null;
+        const slowOut2 = new Writable({
+          highWaterMark: 16,
+          write(_c, _e, cb) {
+            writeCount++;
+            if (writeCount === 1) { cb(); return; } // initialize response succeeds immediately
+            // Ring notification write: trigger stdin EOF BEFORE cb completes!
+            holdRingCb = cb;
+            setTimeout(() => {
+              inp2.end(); // stdin EOF arrives while ring write is still pending!
+              setTimeout(() => { try { holdRingCb(); } catch {} }, 40);
+            }, 30);
+          },
+        });
+        const srv2 = new ClaudeChannelMcpServer({
+          agentId: 'doorbell-trial-claude',
+          socketPath: sock,
+          bindingRecordFile: recPath,
+          expectedLaunchId: process.env.HYTHE_LAUNCH_ID,
+          trialBundle: bundle,
+          input: inp2,
+          output: slowOut2,
+          writeTimeoutMs: 1500,
+        });
+        await srv2.start();
+        inp2.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\\n');
+        await new Promise((r) => setTimeout(r, 40));
+        inp2.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\\n');
+        await new Promise((r) => setTimeout(r, 40));
+        assert.equal(srv2.getMcpState(), 'ready');
+
+        const recRes = readLaunchBindingRecord(recPath);
+        assert.equal(recRes.ok, true);
+        const rec = recRes.record;
+        const body = JSON.stringify({
+          agentId: rec.agentId,
+          launchId: rec.launchId,
+          tenantId: 'default',
+          messageId: 'msg-d3-eof-mid-write',
+          sender: 'grok',
+          trialBundleHash: rec.trialBundleHash,
+        });
+        const nonce = crypto.randomBytes(16).toString('hex');
+        const auth = computeChannelRequestHmac(rec.sessionSecret, 'POST', '/ring', nonce, body);
+        const ringRes = await new Promise((resolve, reject) => {
+          const req = http.request(
+            {
+              socketPath: sock,
+              path: '/ring',
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Content-Length': Buffer.byteLength(body),
+                'x-hythe-channel-nonce': nonce,
+                'x-hythe-channel-auth': auth,
+              },
+            },
+            (res) => {
+              let raw = '';
+              res.on('data', (c) => (raw += c));
+              res.on('end', () => resolve({ statusCode: res.statusCode, json: JSON.parse(raw) }));
+            },
+          );
+          req.on('error', reject);
+          req.write(body);
+          req.end();
+        });
+        assert.equal(ringRes.statusCode, 502, 'EOF during pending ring write must return 502, never 200');
+        assert.notEqual(ringRes.json.delivered, true);
+        assert.equal(ringRes.json.uncertain, true);
+        await srv2.stop();
+        fs.writeFileSync(${JSON.stringify(d3Result)}, JSON.stringify({ ok: true }), 'utf8');
+        `,
+        'utf8',
+      );
+
+      const tpl = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'tpl'), waitReady: true });
+      await tpl.stop();
+      const sock = path.join(caseDir, 'd3.sock');
+      const recFile = path.join(caseDir, 'd3.launch.json');
+      const launcher = new TrialLaneLauncher({
+        agentId: 'doorbell-trial-claude',
+        socketPath: sock,
+        bindingRecordFile: recFile,
+        trialBundle: tpl.trialBundle,
+        sessionBin: process.execPath,
+        sessionPrefixArgs: [d3Host],
+        stdio: ['ignore', 'ignore', 'pipe'],
+        extraEnv: { D3_LAUNCH: tpl.trialBundle.launchScriptFile },
+      });
+      await launcher.start();
+      try {
+        assert.ok(await waitFor(() => fs.existsSync(d3Result), 5000), 'D3 child assertions must pass');
+        assert.equal(JSON.parse(fs.readFileSync(d3Result, 'utf8')).ok, true);
+      } finally {
+        await launcher.stop();
+      }
+    });
+
+    // =========================================================================
+    // CASE 38 (D4): Overlapping stale-socket recovery abandons unlink if socket inode changed
+    // =========================================================================
+    await runCase(38, 'D4 stale recovery abandons unlink if socket identity changed during probe', async ({ caseDir }) => {
+      const d4Host = path.join(caseDir, 'd4-host.mjs');
+      const d4Child = path.join(caseDir, 'd4-child.mjs');
+      const d4Result = path.join(caseDir, 'd4-result.json');
+      fs.writeFileSync(
+        d4Host,
+        `
+        import { spawn } from 'node:child_process';
+        const settingsFile = process.argv[process.argv.indexOf('--settings') + 1];
+        const mcpConfigFile = process.argv[process.argv.indexOf('--mcp-config') + 1];
+        const c = spawn(process.execPath, [${JSON.stringify(d4Child)}], {
+          stdio: 'inherit',
+          env: { ...process.env, D4_SETTINGS: settingsFile, D4_MCP: mcpConfigFile }
+        });
+        c.once('exit', (code) => process.exit(code ?? 0));
+        `,
+        'utf8',
+      );
+      fs.writeFileSync(
+        d4Child,
+        `
+        import assert from 'node:assert/strict';
+        import fs from 'node:fs';
+        import net from 'node:net';
+        import { PassThrough } from 'node:stream';
+        import { ClaudeChannelMcpServer } from ${JSON.stringify(CHANNEL_SERVER_DIST)};
+        const sock = process.env.HYTHE_CHANNEL_SOCKET;
+
+        // Create a stale socket first.
+        const dead = net.createServer();
+        await new Promise((r) => dead.listen(sock, r));
+        const tmp = sock + '.stale';
+        fs.renameSync(sock, tmp);
+        await new Promise((r) => dead.close(() => r()));
+        fs.renameSync(tmp, sock);
+
+        // During probe hook, replace sock with an external live server (different inode!).
+        const replacement = net.createServer();
+        let replacementInode = null;
+        const srv = new ClaudeChannelMcpServer({
+          agentId: 'doorbell-trial-claude',
+          socketPath: sock,
+          bindingRecordFile: process.env.HYTHE_CHANNEL_BINDING_RECORD_FILE,
+          expectedLaunchId: process.env.HYTHE_LAUNCH_ID,
+          trialBundle: {
+            settingsFile: process.env.D4_SETTINGS,
+            mcpConfigFile: process.env.D4_MCP,
+            launchScriptFile: process.env.D4_LAUNCH,
+          },
+          input: new PassThrough(),
+          output: new PassThrough(),
+          afterLivenessProbeHook: async () => {
+            // Keep old inode pinned so tmpfs cannot recycle the same inode number for replacement!
+            fs.renameSync(sock, sock + '.old-pinned');
+            await new Promise((r) => replacement.listen(sock, r));
+            replacementInode = fs.lstatSync(sock).ino;
+          },
+        });
+        await assert.rejects(() => srv.start(), /socket identity changed during probe/i);
+        assert.ok(fs.existsSync(sock), 'Replacement socket MUST NOT be unlinked when identity changed');
+        assert.equal(fs.lstatSync(sock).ino, replacementInode);
+        await new Promise((r) => replacement.close(() => r()));
+        try { if (fs.existsSync(sock)) fs.unlinkSync(sock); } catch {}
+        try { if (fs.existsSync(sock + '.old-pinned')) fs.unlinkSync(sock + '.old-pinned'); } catch {}
+        fs.writeFileSync(${JSON.stringify(d4Result)}, JSON.stringify({ ok: true }), 'utf8');
+        `,
+        'utf8',
+      );
+
+      const tpl = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'tpl'), waitReady: true });
+      await tpl.stop();
+      const sock = path.join(caseDir, 'd4.sock');
+      const recFile = path.join(caseDir, 'd4.launch.json');
+      const launcher = new TrialLaneLauncher({
+        agentId: 'doorbell-trial-claude',
+        socketPath: sock,
+        bindingRecordFile: recFile,
+        trialBundle: tpl.trialBundle,
+        sessionBin: process.execPath,
+        sessionPrefixArgs: [d4Host],
+        stdio: ['ignore', 'ignore', 'pipe'],
+        extraEnv: { D4_LAUNCH: tpl.trialBundle.launchScriptFile },
+      });
+      await launcher.start();
+      try {
+        assert.ok(await waitFor(() => fs.existsSync(d4Result), 5000));
+        assert.equal(JSON.parse(fs.readFileSync(d4Result, 'utf8')).ok, true);
+      } finally {
+        await launcher.stop();
+      }
+    });
+
+    // =========================================================================
+    // CASE 39 (M1): Bounded retry on transient getMessageMetadata failures + give-up logging
+    // =========================================================================
+    await runCase(39, 'M1 bounded metadata fetch retry recovers ring and logs give-up on exhaustion', async ({ caseDir, caseLogs, logger }) => {
+      const ch = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'ch') });
+      const cfg = makeConfig(caseDir, [makeTrialChannelLane(ch)], {
+        maxMetadataFetchRetries: 2,
+        metadataRetryBaseMs: 40,
+        metadataRetryMaxMs: 100,
+      });
+      const service = new DirectDoorbellService(cfg, logger);
+      service.start();
+      try {
+        assert.ok(await waitFor(() => serviceConnected(service, 'doorbell-trial-claude')));
+
+        // 39a. Fail get_message_detail twice, succeed on 3rd attempt -> ring MUST NOT be lost!
+        mock.failNextGetMessageDetailCount = 2;
+        mock.addMessage({
+          id: 'msg-m1-recover-001',
+          from: 'claude-desktop-ws01',
+          authoredBy: 'claude-desktop-ws01',
+          to: 'doorbell-trial-claude',
+          messageType: 'task',
+          attributionSource: 'credential',
+        });
+        assert.ok(
+          await waitFor(
+            () => service.getDedupeRecord('doorbell-trial-claude', 'msg-m1-recover-001')?.status === 'awaiting_reply',
+            4000,
+          ),
+          'Transient metadata fetch failure must retry and deliver ring',
+        );
+        assert.equal(ch.getChannelNotifications().length, 1);
+
+        // 39b. Fail get_message_detail > maxMetadataFetchRetries -> must log ring_metadata_fetch_gave_up!
+        mock.failNextGetMessageDetailCount = 10;
+        mock.addMessage({
+          id: 'msg-m1-giveup-002',
+          from: 'claude-desktop-ws01',
+          authoredBy: 'claude-desktop-ws01',
+          to: 'doorbell-trial-claude',
+          messageType: 'task',
+          attributionSource: 'credential',
+        });
+        assert.ok(
+          await waitFor(
+            () =>
+              caseLogs.some(
+                (e) => e.event === 'ring_metadata_fetch_gave_up' && e.messageId === 'msg-m1-giveup-002',
+              ),
+            4000,
+          ),
+          'Exhausted metadata retries must log ring_metadata_fetch_gave_up',
+        );
+      } finally {
+        await service.stop();
+        await ch.stop();
+      }
+    });
+
+    // =========================================================================
+    // CASE 40 (M2 + freshness-window catch-up): Retry whoami/reconcile failures & recover already-read fresh message
+    // =========================================================================
+    await runCase(40, 'M2 bounded reconcile/whoami retry and freshness-window catch-up of read message', async ({ caseDir, caseLogs, logger }) => {
+      const ch = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'ch') });
+      // Seed a fresh message that was ALREADY marked read BEFORE connect!
+      mock.addMessage(
+        {
+          id: 'msg-m2-read-fresh-001',
+          from: 'grok',
+          authoredBy: 'grok',
+          to: 'doorbell-trial-claude',
+          messageType: 'task',
+          attributionSource: 'credential',
+          readAt: new Date().toISOString(),
+        },
+        { pushWs: false },
+      );
+      // Fail whoami once AND catch-up reconcile once -> must retry while connected and recover the message!
+      mock.failNextWhoAmICount = 1;
+      mock.failNextReconcileCount = 1;
+
+      const cfg = makeConfig(caseDir, [makeTrialChannelLane(ch)], {
+        maxReconcileRetries: 4,
+        reconcileRetryBaseMs: 40,
+        reconcileRetryMaxMs: 120,
+      });
+      const service = new DirectDoorbellService(cfg, logger);
+      service.start();
+      try {
+        assert.ok(
+          await waitFor(
+            () =>
+              service.getDedupeRecord('doorbell-trial-claude', 'msg-m2-read-fresh-001')?.status ===
+              'awaiting_reply',
+            5000,
+          ),
+          'Service must retry whoami & reconcile with backoff and recover already-read fresh message',
+        );
+        assert.ok(caseLogs.some((e) => e.event === 'whoami_failed'));
+        assert.ok(caseLogs.some((e) => e.event === 'connect_reconcile_retry_scheduled'));
+        assert.equal(ch.getChannelNotifications().length, 1);
+      } finally {
+        await service.stop();
+        await ch.stop();
+      }
+    });
+
+    // =========================================================================
+    // CASE 41 (M3 + M4): Single-instance lock & late reply acceptance after replyTimeoutMs
+    // =========================================================================
+    await runCase(41, 'M3 single-instance lock & M4 late reply upgrades no_reply to replied without resending', async ({ caseDir, caseLogs, logger }) => {
+      const ch = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'ch') });
+      let nowMs = Date.now();
+      const cfg = makeConfig(caseDir, [makeTrialChannelLane(ch)], {
+        replyTimeoutMs: 400,
+        lateReplyWatchMs: 5_000,
+        replyPollIntervalMs: 40,
+      });
+
+      const svc1 = new DirectDoorbellService(cfg, logger, { nowFn: () => nowMs });
+      svc1.start();
+      try {
+        // 41a (M3): Second copy on same dedupeFile MUST refuse to start!
+        const svc2 = new DirectDoorbellService(cfg, logger);
+        assert.throws(() => svc2.start(), /already running/i);
+
+        // 41b (M4): Deliver ring -> advance clock past replyTimeoutMs -> no_reply -> late reply upgrades to replied!
+        assert.ok(await waitFor(() => serviceConnected(svc1, 'doorbell-trial-claude')));
+        mock.addMessage({
+          id: 'msg-m4-late-001',
+          from: 'claude-desktop-ws01',
+          authoredBy: 'claude-desktop-ws01',
+          to: 'doorbell-trial-claude',
+          messageType: 'task',
+          attributionSource: 'credential',
+          timestamp: new Date(nowMs).toISOString(),
+        });
+        assert.ok(
+          await waitFor(
+            () => svc1.getDedupeRecord('doorbell-trial-claude', 'msg-m4-late-001')?.status === 'awaiting_reply',
+          ),
+        );
+
+        nowMs += 600; // past replyTimeoutMs (400ms), still within lateReplyWatchMs (5000ms)
+        assert.ok(
+          await waitFor(
+            () => svc1.getDedupeRecord('doorbell-trial-claude', 'msg-m4-late-001')?.status === 'no_reply',
+          ),
+        );
+
+        // Late credential-proven reply arrives AFTER replyTimeoutMs!
+        mock.addMessage(
+          {
+            id: 'reply-m4-late-001',
+            from: 'doorbell-trial-claude',
+            authoredBy: 'doorbell-trial-claude',
+            to: 'claude-desktop-ws01',
+            messageType: 'response',
+            attributionSource: 'credential',
+            timestamp: new Date(nowMs + 50).toISOString(),
+            content: 'Valid late reply citing msg-m4-late-001.',
+          },
+          { pushWs: false },
+        );
+
+        assert.ok(
+          await waitFor(
+            () => svc1.getDedupeRecord('doorbell-trial-claude', 'msg-m4-late-001')?.status === 'replied',
+          ),
+          'Valid late reply after replyTimeoutMs must upgrade no_reply -> replied',
+        );
+        const rec = svc1.getDedupeRecord('doorbell-trial-claude', 'msg-m4-late-001');
+        assert.equal(rec?.lateReply, true);
+        assert.equal(rec?.replyMessageId, 'reply-m4-late-001');
+        assert.ok(caseLogs.some((e) => e.event === 'ring_late_reply_confirmed'));
+        assert.equal(ch.getChannelNotifications().length, 1, 'Must NEVER resend ring');
+      } finally {
+        await svc1.stop();
+      }
+
+      // 41c (M3): Stale lock left by dead PID is safely recovered on startup!
+      const lockPath = `${cfg.dedupeFile}.lock`;
+      fs.writeFileSync(
+        lockPath,
+        JSON.stringify({ pid: 999999999, startTimeTicks: '1', createdAt: new Date().toISOString() }) + '\n',
+        { mode: 0o600 },
+      );
+      const svc3 = new DirectDoorbellService(cfg, logger, { nowFn: () => nowMs });
+      svc3.start();
+      try {
+        assert.ok(await waitFor(() => serviceConnected(svc3, 'doorbell-trial-claude')));
+      } finally {
+        await svc3.stop();
+        await ch.stop();
+      }
+      assert.equal(fs.existsSync(lockPath), false, 'Orderly stop() must release instance lock');
     });
 
     console.log(`\nALL ${results.length}/${results.length} CASES PASSED.`);

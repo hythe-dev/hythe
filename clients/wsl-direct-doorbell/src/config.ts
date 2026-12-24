@@ -197,8 +197,15 @@ export function normalizeConfig(raw: Partial<DoorbellConfig>): DoorbellConfig {
     maxHoldMs: raw.maxHoldMs ?? 300_000,
     postDeliverDelayMs: raw.postDeliverDelayMs ?? 250,
     httpTimeoutMs: raw.httpTimeoutMs ?? 10_000,
-    replyTimeoutMs: raw.replyTimeoutMs ?? 120_000,
+    replyTimeoutMs: raw.replyTimeoutMs ?? 600_000,
+    lateReplyWatchMs: raw.lateReplyWatchMs ?? 3_600_000,
     replyPollIntervalMs: raw.replyPollIntervalMs ?? 5_000,
+    maxMetadataFetchRetries: raw.maxMetadataFetchRetries ?? 5,
+    metadataRetryBaseMs: raw.metadataRetryBaseMs ?? 500,
+    metadataRetryMaxMs: raw.metadataRetryMaxMs ?? 10_000,
+    maxReconcileRetries: raw.maxReconcileRetries ?? 5,
+    reconcileRetryBaseMs: raw.reconcileRetryBaseMs ?? 500,
+    reconcileRetryMaxMs: raw.reconcileRetryMaxMs ?? 10_000,
     maxReconcilePages: raw.maxReconcilePages ?? 10,
     maxReplySearchPages: raw.maxReplySearchPages ?? 10,
     dedupeMaxEntries: raw.dedupeMaxEntries ?? 10_000,
@@ -357,5 +364,14 @@ export function validateConfig(cfg: DoorbellConfig): void {
   }
   if (!Number.isInteger(cfg.dedupeMaxEntries) || cfg.dedupeMaxEntries < 1) {
     throw new Error('dedupeMaxEntries must be an integer >= 1');
+  }
+  if (cfg.lateReplyWatchMs < cfg.replyTimeoutMs) {
+    throw new Error('lateReplyWatchMs must be >= replyTimeoutMs');
+  }
+  if (!Number.isInteger(cfg.maxMetadataFetchRetries) || cfg.maxMetadataFetchRetries < 0) {
+    throw new Error('maxMetadataFetchRetries must be an integer >= 0');
+  }
+  if (!Number.isInteger(cfg.maxReconcileRetries) || cfg.maxReconcileRetries < 0) {
+    throw new Error('maxReconcileRetries must be an integer >= 0');
   }
 }

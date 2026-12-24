@@ -251,7 +251,17 @@ function verifyProtectedUnixSocket(socketPath: string): { ok: boolean; reason?: 
  *
  * Trust boundary note: Operates within the same-UID local-user trust boundary.
  */
+interface AdmittedLaunchIdentity {
+  launchId: string;
+  sessionPid: number;
+  sessionStartTimeTicks: string;
+  channelPid: number;
+  bundleHash: string;
+}
+
 export class ClaudeChannelAdapter implements DeliveryAdapter {
+  /** D2: Retains the admitted per-launch identity verified in preflight through deliver(). */
+  private readonly admittedLaunches = new Map<string, AdmittedLaunchIdentity>();
   private verifyLaneAndLaunchBinding(
     lane: LaneConfig,
   ):
@@ -476,6 +486,15 @@ export class ClaudeChannelAdapter implements DeliveryAdapter {
       };
     }
 
+    // D2: Record exact admitted launch + peer lineage identity to verify again at deliver().
+    this.admittedLaunches.set(lane.agentId, {
+      launchId: check.record.launchId,
+      sessionPid: check.record.sessionPid,
+      sessionStartTimeTicks: check.record.sessionStartTimeTicks,
+      channelPid: status.channelPid,
+      bundleHash: check.bundleHash,
+    });
+
     return null;
   }
 
@@ -486,6 +505,41 @@ export class ClaudeChannelAdapter implements DeliveryAdapter {
   ): Promise<DeliveryOutcome> {
     const check = this.verifyLaneAndLaunchBinding(lane);
     if (!check.ok) return check.outcome;
+
+    // D2: Enforce admitted launch identity continuity & repeat peer lineage check right at deliver()!
+    const admitted = this.admittedLaunches.get(lane.agentId);
+    this.admittedLaunches.delete(lane.agentId);
+    if (!admitted) {
+      return {
+        status: 'refuse',
+        reason: 'delivery_without_admitted_preflight',
+        detail: 'channel_delivery_requires_prior_preflight_admission',
+      };
+    }
+    if (
+      admitted.launchId !== check.record.launchId ||
+      admitted.sessionPid !== check.record.sessionPid ||
+      admitted.sessionStartTimeTicks !== check.record.sessionStartTimeTicks ||
+      admitted.bundleHash !== check.bundleHash
+    ) {
+      return {
+        status: 'refuse',
+        reason: 'launch_identity_changed_since_preflight',
+        detail: 'bound_session_identity_changed_before_deliver',
+      };
+    }
+    const lineageAtDeliver = verifyProcessLineage(
+      admitted.channelPid,
+      check.record.sessionPid,
+      check.record.sessionStartTimeTicks,
+    );
+    if (!lineageAtDeliver.ok) {
+      return {
+        status: 'refuse',
+        reason: 'channel_lineage_changed_before_deliver',
+        detail: lineageAtDeliver.reason ?? 'channel_pid_lineage_invalid_at_deliver',
+      };
+    }
 
     try {
       const res = await requestSignedUnixSocketJson({
@@ -516,7 +570,8 @@ export class ClaudeChannelAdapter implements DeliveryAdapter {
       if (
         res.statusCode === 200 &&
         res.body.delivered === true &&
-        res.body.launchId === check.record.launchId
+        res.body.launchId === check.record.launchId &&
+        res.body.channelPid === admitted.channelPid
       ) {
         return { status: 'delivered', detail: 'claude_channel_pushed' };
       }

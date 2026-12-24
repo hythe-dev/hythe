@@ -1,6 +1,128 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { readProcInfo } from './launch-binding.js';
 import type { DedupeRecord, DedupeStatus } from './types.js';
+
+/**
+ * Exclusive single-instance service lock (`${dedupeFile}.lock`, mode `0600` via `O_CREAT|O_EXCL`)
+ * acquired BEFORE loading `DurableDedupeStore` (M3).
+ * - Refuses a second concurrent service copy while the lock holder's `(pid, startTimeTicks)` is alive.
+ * - Safely recovers a stale lock left behind by a crashed/killed service only after verifying
+ *   the lock holder is dead/reused AND confirming `(dev, ino)` before unlink.
+ * - `release()` removes ONLY the lock inode created by this instance.
+ */
+export class ServiceInstanceLock {
+  private readonly lockPath: string;
+  private ownedInode: { dev: number; ino: number } | null = null;
+
+  constructor(dedupeFilePath: string) {
+    this.lockPath = `${path.resolve(dedupeFilePath)}.lock`;
+  }
+
+  public getLockPath(): string {
+    return this.lockPath;
+  }
+
+  public acquire(): void {
+    if (this.ownedInode) return;
+    const dir = path.dirname(this.lockPath);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(dir, 0o700);
+
+    const selfInfo = readProcInfo(process.pid);
+    const payload = JSON.stringify({
+      pid: process.pid,
+      startTimeTicks: selfInfo?.startTimeTicks ?? '',
+      createdAt: new Date().toISOString(),
+    });
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const fd = fs.openSync(
+          this.lockPath,
+          fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
+          0o600,
+        );
+        try {
+          fs.writeFileSync(fd, payload + '\n', 'utf8');
+          fs.fsyncSync(fd);
+        } finally {
+          fs.closeSync(fd);
+        }
+        const st = fs.lstatSync(this.lockPath);
+        this.ownedInode = { dev: st.dev, ino: st.ino };
+        return;
+      } catch (err) {
+        const e = err as NodeJS.ErrnoException;
+        if (e.code !== 'EEXIST') throw err;
+
+        let st: fs.Stats;
+        try {
+          st = fs.lstatSync(this.lockPath);
+        } catch {
+          continue; // disappeared concurrently
+        }
+        if (st.isSymbolicLink() || !st.isFile()) {
+          throw new Error(`Refusing to start: lock path is not a regular file (${this.lockPath})`);
+        }
+
+        let holderPid = -1;
+        let holderTicks = '';
+        try {
+          const parsed = JSON.parse(fs.readFileSync(this.lockPath, 'utf8')) as {
+            pid?: unknown;
+            startTimeTicks?: unknown;
+          };
+          if (typeof parsed.pid === 'number' && Number.isInteger(parsed.pid)) {
+            holderPid = parsed.pid;
+          }
+          if (typeof parsed.startTimeTicks === 'string') {
+            holderTicks = parsed.startTimeTicks;
+          }
+        } catch {
+          throw new Error(`Another doorbell service instance lock is unreadable (${this.lockPath})`);
+        }
+
+        if (holderPid > 0) {
+          const holderProc = readProcInfo(holderPid);
+          const isAlive =
+            holderProc !== null && (!holderTicks || holderProc.startTimeTicks === holderTicks);
+          if (isAlive) {
+            throw new Error(
+              `Another doorbell service instance is already running (PID ${holderPid}, lock ${this.lockPath})`,
+            );
+          }
+        }
+
+        // Confirmed stale lock (holder dead or PID reused) -> verify inode before unlink.
+        const recheck = fs.lstatSync(this.lockPath);
+        if (recheck.dev === st.dev && recheck.ino === st.ino) {
+          try {
+            fs.unlinkSync(this.lockPath);
+          } catch {
+            // another starter cleaned it
+          }
+        }
+      }
+    }
+
+    throw new Error(`Failed to acquire exclusive doorbell service lock at ${this.lockPath}`);
+  }
+
+  public release(): void {
+    if (!this.ownedInode) return;
+    const owned = this.ownedInode;
+    this.ownedInode = null;
+    try {
+      const st = fs.lstatSync(this.lockPath);
+      if (st.isFile() && st.dev === owned.dev && st.ino === owned.ino) {
+        fs.unlinkSync(this.lockPath);
+      }
+    } catch {
+      // already removed
+    }
+  }
+}
 
 interface DedupeFileFormat {
   version: 2;
@@ -95,6 +217,27 @@ export class DurableDedupeStore {
     return out;
   }
 
+  /**
+   * M4: Returns all `awaiting_reply` records PLUS `no_reply` records still within
+   * `lateReplyWatchMs` of `deliveredAt` so valid late replies still upgrade to `replied`
+   * without ever resending.
+   */
+  public listWatchableForReply(nowMs: number, lateReplyWatchMs: number, laneId?: string): DedupeRecord[] {
+    const out: DedupeRecord[] = [];
+    for (const rec of this.entries.values()) {
+      if (laneId && rec.laneId !== laneId) continue;
+      if (rec.status === 'awaiting_reply') {
+        out.push({ ...rec });
+      } else if (rec.status === 'no_reply') {
+        const deliveredAt = rec.deliveredAt ?? rec.updatedAt;
+        if (nowMs - deliveredAt <= lateReplyWatchMs) {
+          out.push({ ...rec });
+        }
+      }
+    }
+    return out;
+  }
+
   public markInProgress(
     tenantId: string,
     laneId: string,
@@ -178,12 +321,14 @@ export class DurableDedupeStore {
     const key = makeDedupeKey(tenantId, laneId, messageId);
     const existing = this.entries.get(key);
     if (!existing) return undefined;
+    const wasNoReply = existing.status === 'no_reply';
     const rec: DedupeRecord = {
       ...existing,
       status: 'replied',
       updatedAt: nowMs,
       replyMessageId,
       repliedAt: nowMs,
+      ...(wasNoReply ? { lateReply: true } : {}),
     };
     this.entries.set(key, rec);
     this.prune(nowMs);

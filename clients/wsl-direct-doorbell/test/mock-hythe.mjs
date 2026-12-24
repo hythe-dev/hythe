@@ -22,6 +22,9 @@ export class MockHytheServers {
     this.dropHeartbeatAckForLanes = new Set();
     this.reconcileDelayMs = 0;
     this.onGetAiMessagesHook = null;
+    this.failNextGetMessageDetailCount = 0;
+    this.failNextReconcileCount = 0;
+    this.failNextWhoAmICount = 0;
     this.wsServer = null;
     this.wsHttpServer = null;
     this.mcpHttpServer = null;
@@ -111,6 +114,12 @@ export class MockHytheServers {
       }
 
       if (req.method === 'GET' && req.url === '/agent/whoami') {
+        if (this.failNextWhoAmICount > 0) {
+          this.failNextWhoAmICount--;
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'injected_whoami_transient_failure' }));
+          return;
+        }
         const agentKey = req.headers['x-hythe-agent-key'];
         const agentId = req.headers['x-hythe-agent-id'];
         if (!agentKey || typeof agentId !== 'string' || this.agentKeys[agentId] !== agentKey) {
@@ -155,6 +164,12 @@ export class MockHytheServers {
 
         let payload;
         if (toolName === 'get_message_detail') {
+          if (this.failNextGetMessageDetailCount > 0) {
+            this.failNextGetMessageDetailCount--;
+            res.writeHead(503, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'injected_metadata_transient_failure' }));
+            return;
+          }
           const msg = this.messages.get(args.messageId);
           if (!msg || msg.to !== args.agentId) {
             payload = { error: 'Message not found', messageId: args.messageId };
@@ -195,10 +210,17 @@ export class MockHytheServers {
             },
           };
         } else if (toolName === 'get_ai_messages') {
+          const isCatchupCall = !args.from && (args.unreadOnly === true || Boolean(args.since));
+          if (isCatchupCall && this.failNextReconcileCount > 0) {
+            this.failNextReconcileCount--;
+            res.writeHead(503, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'injected_reconcile_transient_failure' }));
+            return;
+          }
           if (this.onGetAiMessagesHook) {
             this.onGetAiMessagesHook(args);
           }
-          if (this.reconcileDelayMs > 0 && args.unreadOnly === true) {
+          if (this.reconcileDelayMs > 0 && isCatchupCall) {
             await new Promise((r) => setTimeout(r, this.reconcileDelayMs));
           }
           const sinceMs = args.since ? Date.parse(args.since) : null;
