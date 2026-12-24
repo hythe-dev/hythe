@@ -5695,14 +5695,15 @@ while True:
         'Inline secret env vars in mcp-config MUST be rejected',
       );
 
-      // Finding 2 (Fix Round 1): Deployment-key alias NEURAL_API_KEY & ADMIN_API_KEY / key-file vars MUST be rejected in both env and args!
+      // Finding 2 (Fix Round 1) + R3 (Fix Round 2): Deployment-key alias NEURAL_API_KEY & ADMIN_API_KEY / key-file vars
+      // MUST be rejected in BOTH `hythe` AND `hythe-doorbell-channel` entries (both `env` objects and `args` assignments)!
       for (const aliasVar of ['NEURAL_API_KEY', 'ADMIN_API_KEY', 'NEURAL_API_KEY_FILE', 'ENGRAM_API_KEY_FILE']) {
         const inlineAliasMcp = structuredClone(baseMcp);
         inlineAliasMcp.mcpServers.hythe.env = { [aliasVar]: 'synthetic-fixture-only' };
         assert.equal(
           validateTrialLaneBundle({ settings: baseSettings, mcpConfig: inlineAliasMcp, launchScript: baseLaunch, expectedAgentId: 'doorbell-trial-claude' }).valid,
           false,
-          `Inline ${aliasVar} in mcp-config env MUST be rejected`,
+          `Inline ${aliasVar} in mcp-config hythe env MUST be rejected`,
         );
 
         const argAliasMcp = structuredClone(baseMcp);
@@ -5710,9 +5711,47 @@ while True:
         assert.equal(
           validateTrialLaneBundle({ settings: baseSettings, mcpConfig: argAliasMcp, launchScript: baseLaunch, expectedAgentId: 'doorbell-trial-claude' }).valid,
           false,
-          `Inline ${aliasVar}=... in mcp-config args MUST be rejected`,
+          `Inline ${aliasVar}=... in mcp-config hythe args MUST be rejected`,
+        );
+
+        const chEnvMcp = structuredClone(baseMcp);
+        chEnvMcp.mcpServers['hythe-doorbell-channel'].env = { [aliasVar]: 'synthetic-fixture-only' };
+        assert.equal(
+          validateTrialLaneBundle({ settings: baseSettings, mcpConfig: chEnvMcp, launchScript: baseLaunch, expectedAgentId: 'doorbell-trial-claude' }).valid,
+          false,
+          `Inline ${aliasVar} in mcp-config hythe-doorbell-channel env MUST be rejected (R3)`,
+        );
+
+        const chArgMcp = structuredClone(baseMcp);
+        chArgMcp.mcpServers['hythe-doorbell-channel'].args.splice(
+          chArgMcp.mcpServers['hythe-doorbell-channel'].args.indexOf('node'),
+          0,
+          `${aliasVar}=synthetic-fixture-only`,
+        );
+        assert.equal(
+          validateTrialLaneBundle({ settings: baseSettings, mcpConfig: chArgMcp, launchScript: baseLaunch, expectedAgentId: 'doorbell-trial-claude' }).valid,
+          false,
+          `Inline ${aliasVar}=... in mcp-config hythe-doorbell-channel args MUST be rejected (R3)`,
         );
       }
+
+      // R3 extra checks on channel server: API_KEY, HYTHE_AGENT_KEY, HYTHE_AGENT_KEY_FILE, --api-key-file, .neural_api_key
+      for (const chSecretVar of ['API_KEY', 'HYTHE_API_KEY', 'HYTHE_AGENT_KEY', 'HYTHE_AGENT_TOKEN', 'HYTHE_AGENT_KEY_FILE']) {
+        const chSecretMcp = structuredClone(baseMcp);
+        chSecretMcp.mcpServers['hythe-doorbell-channel'].env = { [chSecretVar]: 'synthetic-fixture-only' };
+        assert.equal(
+          validateTrialLaneBundle({ settings: baseSettings, mcpConfig: chSecretMcp, launchScript: baseLaunch, expectedAgentId: 'doorbell-trial-claude' }).valid,
+          false,
+          `Inline ${chSecretVar} in hythe-doorbell-channel env MUST be rejected (R3)`,
+        );
+      }
+      const chKeyFileArgMcp = structuredClone(baseMcp);
+      chKeyFileArgMcp.mcpServers['hythe-doorbell-channel'].args.push('--api-key-file', '/home/tomcat65/.neural_api_key');
+      assert.equal(
+        validateTrialLaneBundle({ settings: baseSettings, mcpConfig: chKeyFileArgMcp, launchScript: baseLaunch, expectedAgentId: 'doorbell-trial-claude' }).valid,
+        false,
+        'Channel server --api-key-file / .neural_api_key MUST be rejected (R3)',
+      );
       assert.ok(STRIPPED_SESSION_SECRET_ENV_VARS.includes('NEURAL_API_KEY'), 'NEURAL_API_KEY must be in STRIPPED_SESSION_SECRET_ENV_VARS');
       assert.ok(STRIPPED_SESSION_SECRET_ENV_VARS.includes('ADMIN_API_KEY'), 'ADMIN_API_KEY must be in STRIPPED_SESSION_SECRET_ENV_VARS');
 

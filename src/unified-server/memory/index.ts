@@ -3137,9 +3137,15 @@ export class MemoryManager {
         };
       }
 
-      // HYT-47 Fix Round 1 Finding 4: Authoritative direct-vs-fan-out provenance check.
-      // Reject explicit broadcast/capability fan-out rows AND conservatively refuse legacy
-      // rows that lack direct-recipient provenance (such as `requestedTo: null` or missing metadata).
+      // HYT-47 Fix Round 1 Finding 4 + Fix Round 2 R1/R2:
+      // Authoritative direct-vs-fan-out provenance check.
+      // 1. Explicit broadcast/capability fan-out markers -> RING_BROADCAST_NOT_REPLYABLE.
+      // 2. Any row lacking an authoritative `deliveryMode === 'direct'` (including ALL legacy
+      //    pre-Option-B rows, even if `original.requestedTo` named this lane, because main 61d3c769
+      //    retained `original.requestedTo` on mixed `to + broadcast: true` fan-outs) ->
+      //    conservatively refused as RING_PROVENANCE_AMBIGUOUS.
+      // 3. Authoritative `deliveryMode === 'direct'` (produced by the actual explicit-recipient
+      //    routing branch) is admitted even if an ignored capability selector existed in the request.
       let ringMeta: any = null;
       if (typeof ringRow.metadata === 'string' && ringRow.metadata.trim()) {
         try {
@@ -3155,7 +3161,6 @@ export class MemoryManager {
         || deliveryMode === 'capabilities'
         || ringMeta?.original?.broadcast === true
         || requestedTo === '*'
-        || (Array.isArray(ringMeta?.original?.capabilities) && ringMeta.original.capabilities.length > 0)
       ) {
         return {
           ok: false as const,
@@ -3163,29 +3168,12 @@ export class MemoryManager {
           message: `Broadcast or capability fan-out message ${ringMessageId} cannot be answered via reply_to_ring`,
         };
       }
-      if (deliveryMode !== undefined) {
-        if (deliveryMode !== 'direct') {
-          return {
-            ok: false as const,
-            code: 'RING_PROVENANCE_AMBIGUOUS' as const,
-            message: `Ring message ${ringMessageId} has unrecognized delivery provenance and cannot be answered via reply_to_ring`,
-          };
-        }
-      } else {
-        // Legacy row created before `deliveryMode` existed: allow ONLY when `original.requestedTo`
-        // explicitly addressed this principal directly; refuse null/missing/ambiguous provenance.
-        const legacyDirectTo = typeof requestedTo === 'string' ? requestedTo.trim() : '';
-        const legacyToCanonical = legacyDirectTo ? this.resolveMailboxAddress(legacyDirectTo, tenantId) : '';
-        if (
-          !legacyDirectTo
-          || (!laneAliases.has(legacyDirectTo) && legacyToCanonical !== canonicalLane)
-        ) {
-          return {
-            ok: false as const,
-            code: 'RING_PROVENANCE_AMBIGUOUS' as const,
-            message: `Ring message ${ringMessageId} lacks direct-recipient provenance and cannot be answered via reply_to_ring`,
-          };
-        }
+      if (deliveryMode !== 'direct') {
+        return {
+          ok: false as const,
+          code: 'RING_PROVENANCE_AMBIGUOUS' as const,
+          message: `Ring message ${ringMessageId} lacks authoritative direct-recipient provenance and cannot be answered via reply_to_ring`,
+        };
       }
 
       const existingReply = this.db.prepare(

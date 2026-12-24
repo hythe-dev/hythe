@@ -350,7 +350,9 @@ export function validateTrialLaneBundle(input: {
         errors.push('mcpConfig hythe server must invoke mcp-stdio-http-bridge.cjs (Option B server-enforced limits)');
       }
 
-      // Option B: Trial lane MUST NOT receive the shared base API key (or any deployment-key alias / raw secret)!
+      // Option B (Fix Round 2 R3): EVERY permitted MCP server entry (`hythe` AND
+      // `hythe-doorbell-channel`) MUST NOT receive the shared base API key or any
+      // deployment/admin/raw/key-file secret via `env` objects or `args` assignments!
       const forbiddenSecretKeys = [
         'API_KEY',
         'NEURAL_API_KEY',
@@ -363,17 +365,29 @@ export function validateTrialLaneBundle(input: {
         'HYTHE_AGENT_KEY',
         'HYTHE_AGENT_TOKEN',
       ];
-      for (const secretKey of forbiddenSecretKeys) {
-        if (hytheEnv[secretKey] !== undefined) {
-          errors.push(`mcpConfig hythe server must not configure shared/raw secret env var ${secretKey}`);
+      const checkNoForbiddenSecrets = (
+        serverName: string,
+        srvArgs: string[],
+        srvEnv: Record<string, string>,
+        extraForbiddenEnvKeys: string[] = [],
+      ): void => {
+        for (const secretKey of [...forbiddenSecretKeys, ...extraForbiddenEnvKeys]) {
+          if (srvEnv[secretKey] !== undefined) {
+            errors.push(`mcpConfig ${serverName} server must not configure shared/raw secret env var ${secretKey}`);
+          }
+          if (srvArgs.some((a) => a.startsWith(`${secretKey}=`))) {
+            errors.push(`mcpConfig ${serverName} server must not assign shared/raw secret ${secretKey}=...`);
+          }
         }
-        if (hytheArgs.some((a) => a.startsWith(`${secretKey}=`))) {
-          errors.push(`mcpConfig hythe server must not assign shared/raw secret ${secretKey}=...`);
+        if (
+          srvArgs.some((a) => a === '--api-key-file' || a.startsWith('--api-key-file=') || a.includes('.neural_api_key'))
+          || Object.values(srvEnv).some((v) => typeof v === 'string' && v.includes('.neural_api_key'))
+        ) {
+          errors.push(`mcpConfig ${serverName} server must not pass --api-key-file or reference .neural_api_key (Option B agent-only auth)`);
         }
-      }
-      if (hytheArgs.some((a) => a === '--api-key-file' || a.startsWith('--api-key-file=') || a.includes('.neural_api_key'))) {
-        errors.push('mcpConfig hythe server must not pass --api-key-file or reference .neural_api_key (Option B agent-only auth)');
-      }
+      };
+
+      checkNoForbiddenSecrets('hythe', hytheArgs, hytheEnv);
 
       const bridgeAgentId = getEnvAssignment(hytheArgs, hytheEnv, 'HYTHE_AGENT_ID');
       if (bridgeAgentId !== input.expectedAgentId) {
@@ -387,6 +401,8 @@ export function validateTrialLaneBundle(input: {
       const ch = servers[TRIAL_CHANNEL_SERVER_NAME];
       const chArgs = ch?.args ?? [];
       const chEnv = ch?.env ?? {};
+      // Channel server never calls Hythe HTTP and must also never hold HYTHE_AGENT_KEY_FILE.
+      checkNoForbiddenSecrets(TRIAL_CHANNEL_SERVER_NAME, chArgs, chEnv, ['HYTHE_AGENT_KEY_FILE']);
       const chAgentBound =
         chArgs.includes(`--agent-id=${input.expectedAgentId}`) ||
         (chArgs.includes('--agent-id') &&

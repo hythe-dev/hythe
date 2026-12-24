@@ -4242,8 +4242,9 @@ export class NeuralMCPServer {
           // sender. Recorded on every row, broadcast and capability sends too.
           const attribution = messageAttribution(context, args.from, senderAgentId);
 
-          // Authoritative direct-vs-fan-out provenance (HYT-47 Fix Round 1 Finding 4):
-          // Server-derived from the actual recipient-selection branch, never caller-supplied.
+          // Authoritative direct-vs-fan-out provenance (HYT-47 Fix Round 1 Finding 4 + Fix Round 2 R2):
+          // Single server-derived selection decision shared across routing, provenance, wake gating, and receipt.
+          // Unused capability selectors supplied alongside an explicit `to` are NOT recorded as fan-out.
           const selectionMode: 'direct' | 'broadcast' | 'capabilities' =
             !broadcast && explicitTarget
               ? 'direct'
@@ -4269,8 +4270,10 @@ export class NeuralMCPServer {
                   requestedFrom: requestedSenderAgentId,
                   requestedTo: explicitTarget || null,
                   selectionMode,
-                  broadcast,
-                  ...(capSelector && capSelector.length > 0 ? { capabilities: [...capSelector] } : {}),
+                  broadcast: selectionMode === 'broadcast',
+                  ...(selectionMode === 'capabilities' && capSelector && capSelector.length > 0
+                    ? { capabilities: [...capSelector] }
+                    : {}),
                 },
                 attribution,
               }
@@ -4286,7 +4289,7 @@ export class NeuralMCPServer {
               tenantId,
               context,
               Array.isArray(args.supersedes) ? args.supersedes : [],
-              !broadcast && !capSelector?.length ? args.wakeTarget : undefined
+              selectionMode === 'direct' ? args.wakeTarget : undefined
             );
             // NE-S6b: Audit log
             this.memoryManager.auditLog('send_ai_message', senderAgentId, content, targetAgentId);
@@ -4315,8 +4318,8 @@ export class NeuralMCPServer {
                   sentCount: results.length,
                   messageIds: results,
                   selection: {
-                    mode: broadcast ? 'broadcast' : (capSelector?.length ? 'capabilities' : 'direct'),
-                    capabilities: capSelector || [],
+                    mode: selectionMode,
+                    capabilities: selectionMode === 'capabilities' ? (capSelector || []) : [],
                     excludeSelf
                   },
                   delivery: {

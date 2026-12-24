@@ -124,10 +124,18 @@ attestation before accepting `reply_to_ring(messageId, body)`.
      (missing IDs and other principals' IDs both return a uniform `RING_NOT_FOUND` error so callers
      cannot probe message-ID existence in other mailboxes within the same tenant),
   2. the message is active (not archived or superseded) and has a valid non-self sender,
-  3. **authoritative direct-vs-fan-out provenance:** messages created via `broadcast: true`,
-     `to: '*'`, or `toCapabilities` fan-out are refused (`RING_BROADCAST_NOT_REPLYABLE`), and
-     legacy rows lacking direct-recipient provenance (`deliveryMode` absent and `original.requestedTo`
-     missing/null/ambiguous) are conservatively refused (`RING_PROVENANCE_AMBIGUOUS`),
+  3. **authoritative direct-vs-fan-out provenance:** routing, metadata provenance, wake gating,
+     and receipts all share one authoritative server-derived `selectionMode` (`'direct' | 'broadcast' | 'capabilities'`).
+     Messages routed via `broadcast: true`, `to: '*'`, or `toCapabilities` fan-out are refused
+     (`RING_BROADCAST_NOT_REPLYABLE`). Explicit-recipient direct sends (`to: <lane>`, even if
+     unused capability selectors were passed) record `deliveryMode: 'direct'` and remain replyable.
+     **Legacy-row conservative rule:** ANY row lacking an authoritative `deliveryMode: 'direct'`
+     (including **all** pre-Option-B historical rows, even pre-Option-B direct rows whose
+     `original.requestedTo` named this lane, because pre-Option-B `main` `61d3c769` retained
+     `original.requestedTo` on mixed `to + broadcast: true` fan-outs) is conservatively refused as
+     `RING_PROVENANCE_AMBIGUOUS`. This tradeoff is acceptable because `doorbell-trial-claude` is a
+     new dedicated trial lane with no pre-Option-B backlog, and every new direct message after
+     deploy carries authoritative `deliveryMode: 'direct'`.
   4. the reply recipient is forced to `original.from_agent` (never caller-chosen), `wakeTarget` is
      never permitted (zero `wake_outbox` enqueue), and
   5. `ring_replies` `PRIMARY KEY (tenant_id, lane_agent_id, ring_message_id)` guarantees at most

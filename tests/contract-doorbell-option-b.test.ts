@@ -1,6 +1,6 @@
 import Database from 'better-sqlite3';
-import { spawn, type ChildProcess } from 'node:child_process';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, type Server as HttpServer } from 'node:http';
 import { createServer as createNetServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -856,16 +856,44 @@ describe('HYT-47 Option B: real-server agent-only auth, tool allowlist, reply_to
       expect(mixedReply.body.result?.isError).toBe(true);
       expect(JSON.parse(mixedReply.body.result.content[0].text).code).toBe('RING_BROADCAST_NOT_REPLYABLE');
 
-      // 9d. Capability fan-out (`toCapabilities`, Finding 4!)
-      const capFanout = await sendRawAsGrok({ toCapabilities: ['optb-fanout-cap'], content: 'Capability fanout task', messageType: 'task' });
-      expect(capFanout.sentCount).toBeGreaterThanOrEqual(2);
-      const capCopy = capFanout.messageIds.find((m: any) => m.to === 'doorbell-trial-claude');
-      expect(capCopy?.messageId).toBeTruthy();
-      const capReply = await callReply({ messageId: capCopy.messageId, body: 'Should not reply to capability fanout' });
-      expect(capReply.body.result?.isError).toBe(true);
-      expect(JSON.parse(capReply.body.result.content[0].text).code).toBe('RING_BROADCAST_NOT_REPLYABLE');
+      // 9d. Real capability fan-out (NO explicit `to`) for BOTH `toCapabilities` and `capabilities` alias -> REFUSED (`RING_BROADCAST_NOT_REPLYABLE`)
+      for (const capField of ['toCapabilities', 'capabilities'] as const) {
+        const capFanout = await sendRawAsGrok({ [capField]: ['optb-fanout-cap'], content: `Capability fanout via ${capField}`, messageType: 'task' });
+        expect(capFanout.sentCount).toBeGreaterThanOrEqual(2);
+        expect(capFanout.selection?.mode).toBe('capabilities');
+        const capCopy = capFanout.messageIds.find((m: any) => m.to === 'doorbell-trial-claude');
+        expect(capCopy?.messageId).toBeTruthy();
+        const capReply = await callReply({ messageId: capCopy.messageId, body: `Should not reply to ${capField} fanout` });
+        expect(capReply.body.result?.isError).toBe(true);
+        expect(JSON.parse(capReply.body.result.content[0].text).code).toBe('RING_BROADCAST_NOT_REPLYABLE');
+      }
 
-      // 9e. Legacy row lacking provenance (`metadata = {}`) -> conservatively refused (`RING_PROVENANCE_AMBIGUOUS`)
+      // 9e (Fix Round 2 R2). Direct send (`to: 'doorbell-trial-claude'`) WITH unused `toCapabilities` OR `capabilities` alias:
+      // explicit-recipient routing wins (sentCount === 1, selection.mode === 'direct'), stored provenance is `direct`,
+      // and `reply_to_ring` SUCCEEDS!
+      for (const capField of ['toCapabilities', 'capabilities'] as const) {
+        const directWithUnusedCap = await sendRawAsGrok({
+          to: 'doorbell-trial-claude',
+          [capField]: ['optb-fanout-cap'],
+          content: `Direct send with ignored ${capField}`,
+          messageType: 'task',
+        });
+        expect(directWithUnusedCap.sentCount).toBe(1);
+        expect(directWithUnusedCap.recipients).toEqual(['doorbell-trial-claude']);
+        expect(directWithUnusedCap.selection?.mode).toBe('direct');
+        expect(directWithUnusedCap.selection?.capabilities).toEqual([]);
+        const msgId = directWithUnusedCap.messageIds[0].messageId;
+        const storedRow = db.prepare('SELECT metadata FROM ai_messages WHERE id = ?').get(msgId) as any;
+        const storedMeta = JSON.parse(storedRow.metadata);
+        expect(storedMeta.deliveryMode).toBe('direct');
+        expect(storedMeta.original?.capabilities).toBeUndefined();
+        const directCapReply = await callReply({ messageId: msgId, body: `Valid direct reply despite ignored ${capField}` });
+        expect(directCapReply.body.result?.isError).not.toBe(true);
+      }
+
+      // 9f (Fix Round 2 R1). Legacy rows WITHOUT authoritative `deliveryMode` (both metadata-less `{}` AND
+      // legacy `{ original: { requestedTo: 'doorbell-trial-claude' } }`, which cannot be distinguished from
+      // old main 61d3c769 mixed `to + broadcast: true` rows) -> conservatively REFUSED (`RING_PROVENANCE_AMBIGUOUS`)!
       const legacyAmbiguousId = await h.server.getMemoryManager().storeMessage(
         'grok',
         'doorbell-trial-claude',
@@ -875,22 +903,22 @@ describe('HYT-47 Option B: real-server agent-only auth, tool allowlist, reply_to
         {},
         'default',
       );
-      const legacyAmbigReply = await callReply({ messageId: legacyAmbiguousId, body: 'Should refuse ambiguous legacy row' });
+      const legacyAmbigReply = await callReply({ messageId: legacyAmbiguousId, body: 'Should refuse metadata-less legacy row' });
       expect(legacyAmbigReply.body.result?.isError).toBe(true);
       expect(JSON.parse(legacyAmbigReply.body.result.content[0].text).code).toBe('RING_PROVENANCE_AMBIGUOUS');
 
-      // 9f. Legacy row WITH explicit direct `original.requestedTo` -> allowed once
-      const legacyDirectId = await h.server.getMemoryManager().storeMessage(
+      const legacyReqToOnlyId = await h.server.getMemoryManager().storeMessage(
         'grok',
         'doorbell-trial-claude',
-        'Legacy direct row with explicit requestedTo',
+        'Legacy row with only original.requestedTo and no deliveryMode',
         'task',
         'normal',
         { original: { requestedFrom: 'grok', requestedTo: 'doorbell-trial-claude' } },
         'default',
       );
-      const legacyDirectReply = await callReply({ messageId: legacyDirectId, body: 'Valid legacy direct reply' });
-      expect(legacyDirectReply.body.result?.isError).not.toBe(true);
+      const legacyReqToReply = await callReply({ messageId: legacyReqToOnlyId, body: 'Should refuse legacy requestedTo-only row' });
+      expect(legacyReqToReply.body.result?.isError).toBe(true);
+      expect(JSON.parse(legacyReqToReply.body.result.content[0].text).code).toBe('RING_PROVENANCE_AMBIGUOUS');
     });
 
     it('standard mcp-stdio-http-bridge.cjs with ZERO base key has zero schema drift vs UnifiedToolSchemas and fixes get_entity_detail', async () => {
@@ -1446,5 +1474,167 @@ describe('HYT-47 Option B: real-server agent-only auth, tool allowlist, reply_to
         await closeWs(wsConn.socket);
       }
     });
+  });
+
+  describe('legacy main 61d3c769 mixed-broadcast DB handoff regression (Fix Round 2 R1)', () => {
+    it('refuses a real historical to + broadcast:true row created by main 61d3c769 (and legacy direct rows lacking deliveryMode) while admitting new direct rows', async () => {
+      const scratch = mkdtempSync(join(tmpdir(), 'hythe-optb-r1-61d3c769-'));
+      const oldDir = join(scratch, 'main-61d3c769');
+      const dbPath = join(scratch, 'handoff.db');
+      const apiKey = `synthetic-r1-handoff-key-${'r'.repeat(36)}`;
+      let candidateServer: NeuralMCPServer | null = null;
+      let candidateHttp: HttpServer | null = null;
+
+      try {
+        // 1. Export exact main 61d3c769 into throwaway scratch and build it
+        execFileSync('mkdir', ['-p', oldDir]);
+        execFileSync(
+          'bash',
+          ['-c', `git -C "${REPO_ROOT}" archive 61d3c769 | tar -x -C "${oldDir}"`],
+          { stdio: 'pipe' },
+        );
+        symlinkSync(join(REPO_ROOT, 'node_modules'), join(oldDir, 'node_modules'));
+        execFileSync(join(REPO_ROOT, 'node_modules/.bin/tsc'), ['-p', join(oldDir, 'tsconfig.json')], {
+          cwd: oldDir,
+          stdio: 'pipe',
+        });
+
+        // 2. Run REAL main 61d3c769 in a clean child process to create:
+        //    (a) a real mixed `to: 'doorbell-trial-claude' + broadcast: true` fan-out row (2 recipients!)
+        //    (b) a real legacy direct `to: 'doorbell-trial-claude'` row (no deliveryMode!)
+        const oldDriver = `
+          import http from 'node:http';
+          process.env.API_KEY = ${JSON.stringify(apiKey)};
+          process.env.HYTHE_AGENT_AUTH_MODE = 'observe';
+          process.env.ENABLE_ADVANCED_MEMORY = 'false';
+          process.env.DISABLE_MESSAGE_HUB = 'true';
+          const { NeuralMCPServer } = await import(${JSON.stringify(`file://${oldDir}/dist/unified-neural-mcp-server.js`)});
+          const srv = new NeuralMCPServer(0, ${JSON.stringify(dbPath)});
+          const httpSrv = http.createServer(srv.app);
+          await new Promise((r) => httpSrv.listen(0, '127.0.0.1', r));
+          const port = httpSrv.address().port;
+          const call = async (name, args) => {
+            const res = await fetch(\`http://127.0.0.1:\${port}/mcp\`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'X-API-Key': ${JSON.stringify(apiKey)} },
+              body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+            });
+            const body = await res.json();
+            return JSON.parse(body.result.content[0].text);
+          };
+          for (const id of ['doorbell-trial-claude', 'claude-hythe']) {
+            await call('register_agent', { agentId: id, name: id, capabilities: ['r1-cap'] });
+          }
+          const mixed = await call('send_ai_message', {
+            from: 'grok',
+            to: 'doorbell-trial-claude',
+            broadcast: true,
+            content: 'Historical main 61d3c769 mixed broadcast',
+            messageType: 'task',
+          });
+          const direct = await call('send_ai_message', {
+            from: 'grok',
+            to: 'doorbell-trial-claude',
+            content: 'Historical main 61d3c769 direct message',
+            messageType: 'task',
+          });
+          await new Promise((r) => httpSrv.close(r));
+          await srv.close();
+          process.stdout.write(JSON.stringify({
+            mixedSentCount: mixed.sentCount,
+            mixedSelection: mixed.selection?.mode,
+            mixedLaneMsgId: mixed.messageIds.find((m) => m.to === 'doorbell-trial-claude')?.messageId,
+            legacyDirectMsgId: direct.messageIds[0]?.messageId,
+          }));
+        `;
+        const oldOut = execFileSync(process.execPath, ['--input-type=module', '-e', oldDriver], {
+          cwd: oldDir,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        const oldResult = JSON.parse(oldOut.trim().split('\n').pop()!);
+        expect(oldResult.mixedSentCount).toBeGreaterThanOrEqual(2);
+        expect(oldResult.mixedSelection).toBe('broadcast');
+        expect(oldResult.mixedLaneMsgId).toBeTruthy();
+        expect(oldResult.legacyDirectMsgId).toBeTruthy();
+
+        // Confirm main 61d3c769 wrote `original.requestedTo === 'doorbell-trial-claude'` with NO `deliveryMode`
+        const inspectDb = new Database(dbPath, { readonly: true });
+        const mixedMeta = JSON.parse(
+          (inspectDb.prepare('SELECT metadata FROM ai_messages WHERE id = ?').get(oldResult.mixedLaneMsgId) as any).metadata,
+        );
+        inspectDb.close();
+        expect(mixedMeta.original?.requestedTo).toBe('doorbell-trial-claude');
+        expect(Object.prototype.hasOwnProperty.call(mixedMeta, 'deliveryMode')).toBe(false);
+
+        // 3. Hand that exact DB to THIS branch's real server with Option B enabled
+        process.env.API_KEY = apiKey;
+        process.env.HYTHE_AGENT_AUTH_MODE = 'observe';
+        process.env.ENABLE_ADVANCED_MEMORY = 'false';
+        process.env.DISABLE_MESSAGE_HUB = 'true';
+        process.env.HYTHE_ENABLE_AGENT_ONLY_AUTH = '1';
+
+        candidateServer = new NeuralMCPServer(0, dbPath);
+        const store: AgentCredentialStore = (candidateServer as any).agentCredentialStore;
+        store.ensurePrincipal({ tenantId: 'default', agentId: 'doorbell-trial-claude', enforcementState: 'enforced', createdBy: 'r1-test' });
+        const trialTok = store.issueCredential({
+          tenantId: 'default',
+          agentId: 'doorbell-trial-claude',
+          scopes: ['agent:self', 'message:read', 'message:send', 'memory:read'],
+          createdBy: 'r1-test',
+        }).token;
+        store.setPrincipalPolicy({
+          tenantId: 'default',
+          agentId: 'doorbell-trial-claude',
+          allowAgentOnlyAuth: true,
+          allowedTools: [...DOORBELL_TRIAL_ALLOWED_TOOLS],
+          allowMessageHubWs: false,
+          actor: 'r1-test',
+        });
+
+        candidateHttp = createHttpServer((candidateServer as any).app);
+        await new Promise<void>((resolveListen, reject) => {
+          candidateHttp!.once('error', reject);
+          candidateHttp!.listen(0, '127.0.0.1', () => resolveListen());
+        });
+        const baseUrl = `http://127.0.0.1:${(candidateHttp.address() as AddressInfo).port}`;
+
+        const reply = (messageId: string, body: string) =>
+          httpJson(baseUrl, '/mcp', {
+            method: 'POST',
+            headers: { 'X-Hythe-Agent-Key': trialTok, 'X-Hythe-Agent-Id': 'doorbell-trial-claude' },
+            body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'reply_to_ring', arguments: { messageId, body } } },
+          });
+
+        // Both the historical mixed broadcast AND the historical direct row lacking deliveryMode MUST be refused!
+        const mixedReply = await reply(oldResult.mixedLaneMsgId, 'Attempt to reply to old main mixed broadcast');
+        expect(mixedReply.body.result?.isError).toBe(true);
+        expect(JSON.parse(mixedReply.body.result.content[0].text).code).toBe('RING_PROVENANCE_AMBIGUOUS');
+
+        const legacyDirectReply = await reply(oldResult.legacyDirectMsgId, 'Attempt to reply to legacy direct row');
+        expect(legacyDirectReply.body.result?.isError).toBe(true);
+        expect(JSON.parse(legacyDirectReply.body.result.content[0].text).code).toBe('RING_PROVENANCE_AMBIGUOUS');
+
+        // A newly created direct message on THIS branch carries `deliveryMode: 'direct'` and succeeds!
+        const newSend = await httpJson(baseUrl, '/mcp', {
+          method: 'POST',
+          headers: { 'X-API-Key': apiKey, 'X-Forwarded-For': '127.0.0.99' },
+          body: {
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'tools/call',
+            params: { name: 'send_ai_message', arguments: { from: 'grok', to: 'doorbell-trial-claude', content: 'Fresh post-upgrade direct ring', messageType: 'task' } },
+          },
+        });
+        expect(newSend.status, `newSend body: ${JSON.stringify(newSend.body)}`).toBe(200);
+        const newMsgId = JSON.parse(newSend.body.result.content[0].text).messageIds[0].messageId;
+        const freshReply = await reply(newMsgId, 'Valid reply to fresh post-upgrade direct ring');
+        expect(freshReply.body.result?.isError).not.toBe(true);
+      } finally {
+        if (candidateHttp) await new Promise<void>((r) => candidateHttp!.close(() => r()));
+        if (candidateServer) await candidateServer.close();
+        rmSync(scratch, { recursive: true, force: true });
+      }
+    }, 30_000);
   });
 });
