@@ -1,0 +1,59 @@
+{
+  "mcpServers": {
+    "hythe": {
+      "command": "/usr/bin/env",
+      "args": [
+        "-u",
+        "API_KEY",
+        "-u",
+        "NEURAL_API_KEY",
+        "-u",
+        "ADMIN_API_KEY",
+        "-u",
+        "HYTHE_API_KEY",
+        "-u",
+        "ENGRAM_API_KEY",
+        "-u",
+        "HYTHE_API_KEY_FILE",
+        "-u",
+        "NEURAL_API_KEY_FILE",
+        "-u",
+        "ENGRAM_API_KEY_FILE",
+        "-u",
+        "ENGRAM_AGENT_ID",
+        "-u",
+        "FROM",
+        "-u",
+        "HYTHE_AGENT_KEY",
+        "-u",
+        "HYTHE_AGENT_TOKEN",
+        "MCP_HOST=100.122.194.64",
+        "MCP_PORT=6174",
+        "HYTHE_AGENT_ID=doorbell-trial-claude",
+        "HYTHE_AGENT_KEY_FILE=/home/tomcat65/.config/hythe/credentials/doorbell-trial-claude.key",
+        "HYTHE_DISABLE_AUTO_REGISTER=1",
+        "node",
+        "/home/tomcat65/projects/hythe/mcp-stdio-http-bridge.cjs"
+      ]
+    },
+    "hythe-doorbell-channel": {
+      "command": "/usr/bin/env",
+      "args": [
+        "node",
+        "/home/tomcat65/projects/hythe/clients/wsl-direct-doorbell/dist/claude-channel-server.js",
+        "--agent-id",
+        "doorbell-trial-claude",
+        "--socket",
+        "/home/tomcat65/.local/state/hythe-wsl-direct-doorbell/channels/doorbell-trial-claude.sock",
+        "--binding-record-file",
+        "/home/tomcat65/.local/state/hythe-wsl-direct-doorbell/channels/doorbell-trial-claude.launch.json",
+        "--settings-file",
+        "/home/tomcat65/.config/hythe/doorbell-trial/settings.json",
+        "--mcp-config-file",
+        "/home/tomcat65/.config/hythe/doorbell-trial/mcp-config.json",
+        "--launch-script-file",
+        "/home/tomcat65/.config/hythe/doorbell-trial/launch-trial-lane.sh"
+      ]
+    }
+  }
+}

@@ -19,12 +19,18 @@ export interface BoundAgentPrincipal {
   credentialId: string;
   scopes: string[];
   enforcementState: AgentPrincipalState;
+  /** Server-controlled per-principal policy (HYT-47 Option B). */
+  allowAgentOnlyAuth?: boolean;
+  /** Explicit per-principal tool allowlist; null/undefined means default tool set. */
+  allowedTools?: string[] | null;
+  /** Whether this principal may connect to Message Hub WebSocket. */
+  allowMessageHubWs?: boolean;
 }
 
 export interface RequestContext {
   tenantId: string;
   userId: string | null;
-  authType: 'jwt' | 'api_key' | 'dev';
+  authType: 'jwt' | 'api_key' | 'dev' | 'agent_key';
   apiKeyId: string | null;
   idpSub: string | null;
   roles: string[];

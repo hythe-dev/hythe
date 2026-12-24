@@ -5,6 +5,8 @@
 
 export {
   authMiddleware,
+  createAuthMiddleware,
+  isAgentOnlyAuthEnabled,
   rateLimitMiddleware,
   messageRateLimitMiddleware,
   validateBody,

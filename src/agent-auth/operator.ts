@@ -15,8 +15,8 @@ import {
 } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AgentCredentialStore } from './credential-store.js';
-import type { AgentCredential, AgentPrincipal } from './types.js';
+import { AgentCredentialStore, parseStoredAllowedTools } from './credential-store.js';
+import type { AgentCredential, AgentPrincipal, AgentPrincipalPolicy } from './types.js';
 
 const TOOL_NAME = 'hythe-agent-auth-operator';
 const AUDIT_SCHEMA_VERSION = 1;
@@ -25,7 +25,7 @@ const SAFE_ID_PATTERN = /^[A-Za-z0-9_.:-]+$/;
 const CREDENTIAL_ID_PATTERN = /^[a-f0-9]{24}$/;
 const CANARY_ATTESTATION_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
-type Operation = 'issue' | 'promote' | 'rotate' | 'revoke' | 'status';
+type Operation = 'issue' | 'promote' | 'rotate' | 'revoke' | 'status' | 'set-policy';
 
 interface CommonOptions {
   operation: Operation;
@@ -72,12 +72,21 @@ export interface StatusOptions extends CommonOptions {
   credentialId?: string;
 }
 
+export interface SetPolicyOptions extends CommonOptions {
+  operation: 'set-policy';
+  actor: string;
+  allowAgentOnlyAuth?: boolean;
+  allowedTools?: string[] | null;
+  allowMessageHubWs?: boolean;
+}
+
 export type AgentAuthOperatorOptions =
   | IssueOptions
   | PromoteOptions
   | RotateOptions
   | RevokeOptions
-  | StatusOptions;
+  | StatusOptions
+  | SetPolicyOptions;
 
 export interface OperatorAudit {
   schemaVersion: number;
@@ -90,6 +99,7 @@ export interface OperatorAudit {
   agentId: string;
   actor?: string;
   principal: Record<string, unknown> | null;
+  policy?: Record<string, unknown> | null;
   credentials: Array<Record<string, unknown>>;
   schemaPresent?: boolean;
   secretDelivery?: {
@@ -130,6 +140,19 @@ function safePrincipal(principal: AgentPrincipal): Record<string, unknown> {
     promotedBy: principal.promotedBy,
     disabledAt: principal.disabledAt,
     disabledBy: principal.disabledBy,
+  };
+}
+
+function safePolicy(policy: AgentPrincipalPolicy | null): Record<string, unknown> | null {
+  if (!policy) return null;
+  return {
+    tenantId: policy.tenantId,
+    agentId: policy.agentId,
+    allowAgentOnlyAuth: policy.allowAgentOnlyAuth,
+    allowedTools: policy.allowedTools ? [...policy.allowedTools] : null,
+    allowMessageHubWs: policy.allowMessageHubWs,
+    updatedAt: policy.updatedAt,
+    updatedBy: policy.updatedBy,
   };
 }
 
@@ -479,11 +502,33 @@ function readStatus(
     );
   }
 
+  let policyRecord: Record<string, unknown> | null = null;
+  if (tableExists(db, 'agent_principal_policies')) {
+    const policyRow = db.prepare(
+      `SELECT tenant_id, agent_id, allow_agent_only_auth, allowed_tools_json,
+              allow_message_hub_ws, updated_at, updated_by
+       FROM agent_principal_policies
+       WHERE tenant_id = ? AND agent_id = ?`,
+    ).get(options.tenantId, options.agentId) as any;
+    if (policyRow) {
+      policyRecord = safePolicy({
+        tenantId: policyRow.tenant_id,
+        agentId: policyRow.agent_id,
+        allowAgentOnlyAuth: policyRow.allow_agent_only_auth === 1,
+        allowedTools: parseStoredAllowedTools(policyRow.allowed_tools_json),
+        allowMessageHubWs: policyRow.allow_message_hub_ws !== 0,
+        updatedAt: policyRow.updated_at,
+        updatedBy: policyRow.updated_by,
+      });
+    }
+  }
+
   return {
     ...base,
     outcome: 'inspected',
     schemaPresent: true,
     principal: safePrincipal(principalFromRow(principalRow)),
+    ...(policyRecord != null ? { policy: policyRecord } : {}),
     credentials: rows.map((row) => safeCredential(credentialFromRow(row))),
   };
 }
@@ -648,7 +693,7 @@ export function runAgentAuthOperator(options: AgentAuthOperatorOptions): Operato
             overlapActive: true,
           },
         };
-      } else {
+      } else if (options.operation === 'revoke') {
         const principal = requirePrincipal(store, options.tenantId, options.agentId);
         const credential = requireCredential(
           store,
@@ -670,6 +715,26 @@ export function runAgentAuthOperator(options: AgentAuthOperatorOptions): Operato
           principal: safePrincipal(principal),
           credentials: [safeCredential(revoked)],
         };
+      } else if (options.operation === 'set-policy') {
+        const principal = requirePrincipal(store, options.tenantId, options.agentId);
+        const policy = store.setPrincipalPolicy({
+          tenantId: options.tenantId,
+          agentId: options.agentId,
+          allowAgentOnlyAuth: options.allowAgentOnlyAuth,
+          allowedTools: options.allowedTools,
+          allowMessageHubWs: options.allowMessageHubWs,
+          actor: options.actor,
+          now: occurredAt,
+        });
+        audit = {
+          ...base,
+          outcome: 'applied',
+          principal: safePrincipal(principal),
+          policy: safePolicy(policy),
+          credentials: [],
+        };
+      } else {
+        operatorError('INVALID_OPERATION', 'unsupported operation');
       }
     }
 
@@ -710,6 +775,10 @@ Usage:
                           [--scope <scope> ...] [--not-before <ISO>] [--expires-at <ISO>]
   hythe-agent-auth revoke --db <file> --tenant-id <id> --agent-id <id> --actor <id>
                           --credential-id <id>
+  hythe-agent-auth set-policy --db <file> --tenant-id <id> --agent-id <id> --actor <id>
+                          [--allow-agent-only-auth true|false]
+                          [--allow-tool <tool> ... | --clear-allowed-tools]
+                          [--allow-message-hub-ws true|false]
   hythe-agent-auth status --db <file> --tenant-id <id> --agent-id <id>
                           [--credential-id <id>]
 
@@ -727,14 +796,24 @@ const VALUE_FLAGS = new Set([
   '--secret-file',
   '--not-before',
   '--expires-at',
+  '--allow-agent-only-auth',
+  '--allow-tool',
+  '--allow-message-hub-ws',
 ]);
-const BOOLEAN_FLAGS = new Set(['--create-principal']);
+const BOOLEAN_FLAGS = new Set(['--create-principal', '--clear-allowed-tools']);
+
+function parseBoolFlag(raw: string | undefined, flag: string): boolean | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === 'true' || raw === '1') return true;
+  if (raw === 'false' || raw === '0') return false;
+  operatorError('INVALID_ARGUMENT', `${flag} must be true or false`);
+}
 
 function parseCommandLine(argv: string[]): AgentAuthOperatorOptions | 'help' {
   if (argv.length === 0 || argv.includes('--help') || argv.includes('-h')) return 'help';
   const operation = argv[0] as Operation;
-  if (!['issue', 'promote', 'rotate', 'revoke', 'status'].includes(operation)) {
-    operatorError('INVALID_OPERATION', 'operation must be issue, promote, rotate, revoke, or status');
+  if (!['issue', 'promote', 'rotate', 'revoke', 'status', 'set-policy'].includes(operation)) {
+    operatorError('INVALID_OPERATION', 'operation must be issue, promote, rotate, revoke, set-policy, or status');
   }
 
   const values = new Map<string, string[]>();
@@ -752,7 +831,7 @@ function parseCommandLine(argv: string[]): AgentAuthOperatorOptions | 'help' {
       operatorError('MISSING_ARGUMENT_VALUE', `${flag} requires a value`);
     }
     const prior = values.get(flag) ?? [];
-    if (flag !== '--scope' && prior.length > 0) {
+    if (flag !== '--scope' && flag !== '--allow-tool' && prior.length > 0) {
       operatorError('DUPLICATE_ARGUMENT', `${flag} may be supplied only once`);
     }
     prior.push(value);
@@ -783,7 +862,9 @@ function parseCommandLine(argv: string[]): AgentAuthOperatorOptions | 'help' {
           ? ['--actor', '--credential-id']
           : operation === 'rotate'
             ? ['--actor', '--credential-id', '--scope', '--secret-file', '--not-before', '--expires-at']
-            : ['--actor', '--credential-id']),
+            : operation === 'set-policy'
+              ? ['--actor', '--allow-agent-only-auth', '--allow-tool', '--allow-message-hub-ws']
+              : ['--actor', '--credential-id']),
   ]);
   for (const suppliedFlag of values.keys()) {
     if (!allowedValueFlags.has(suppliedFlag)) {
@@ -802,6 +883,9 @@ function parseCommandLine(argv: string[]): AgentAuthOperatorOptions | 'help' {
 
   const actor = required('--actor');
   if (operation === 'issue') {
+    if (booleans.has('--clear-allowed-tools')) {
+      operatorError('INVALID_ARGUMENT', '--clear-allowed-tools is valid only for set-policy');
+    }
     const scopes = values.get('--scope') ?? [];
     if (scopes.length === 0) operatorError('MISSING_ARGUMENT', 'at least one --scope is required');
     return {
@@ -815,7 +899,35 @@ function parseCommandLine(argv: string[]): AgentAuthOperatorOptions | 'help' {
       expiresAt: values.get('--expires-at')?.[0],
     };
   }
-  if (booleans.size > 0) operatorError('INVALID_ARGUMENT', '--create-principal is valid only for issue');
+  if (operation === 'set-policy') {
+    if (booleans.has('--create-principal')) {
+      operatorError('INVALID_ARGUMENT', '--create-principal is valid only for issue');
+    }
+    const clearAllowedTools = booleans.has('--clear-allowed-tools');
+    const allowTools = values.get('--allow-tool');
+    if (clearAllowedTools && allowTools && allowTools.length > 0) {
+      operatorError('INVALID_ARGUMENT', '--allow-tool and --clear-allowed-tools cannot be combined');
+    }
+    const allowAgentOnlyAuth = parseBoolFlag(values.get('--allow-agent-only-auth')?.[0], '--allow-agent-only-auth');
+    const allowMessageHubWs = parseBoolFlag(values.get('--allow-message-hub-ws')?.[0], '--allow-message-hub-ws');
+    if (
+      allowAgentOnlyAuth === undefined
+      && allowMessageHubWs === undefined
+      && !clearAllowedTools
+      && (!allowTools || allowTools.length === 0)
+    ) {
+      operatorError('MISSING_ARGUMENT', 'set-policy requires at least one policy option');
+    }
+    return {
+      ...common,
+      operation,
+      actor,
+      allowAgentOnlyAuth,
+      allowedTools: clearAllowedTools ? null : allowTools,
+      allowMessageHubWs,
+    };
+  }
+  if (booleans.size > 0) operatorError('INVALID_ARGUMENT', 'unexpected boolean flag for this operation');
   if (operation === 'promote') {
     return {
       ...common,

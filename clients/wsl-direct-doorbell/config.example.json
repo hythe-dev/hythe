@@ -1,0 +1,135 @@
+{
+  "tenantId": "default",
+  "messageHubWsUrl": "ws://100.122.194.64:3004",
+  "hytheHttpUrl": "http://100.122.194.64:6174",
+  "apiKeyFile": "~/.neural_api_key",
+  "tmuxSocket": "devfleet",
+  "dedupeFile": "~/.local/state/hythe-wsl-direct-doorbell/dedupe.json",
+  "offSwitchFile": "~/.local/state/hythe-wsl-direct-doorbell/OFF",
+  "logFile": "~/.local/state/hythe-wsl-direct-doorbell/doorbell.jsonl",
+  "allowedSenders": [
+    "claude-desktop-ws01",
+    "grok"
+  ],
+  "allowedMessageTypes": [
+    "task",
+    "query"
+  ],
+  "maxRingsPerHourPerLane": 6,
+  "rateLimitWindowMs": 3600000,
+  "maxMessageAgeMs": 900000,
+  "maxFutureSkewMs": 60000,
+  "heartbeatIntervalMs": 22000,
+  "heartbeatAckTimeoutMs": 8000,
+  "sleepJumpThresholdMs": 15000,
+  "reconnectBaseMs": 1000,
+  "reconnectMaxMs": 30000,
+  "pendingPollIntervalMs": 1500,
+  "maxHoldMs": 300000,
+  "postDeliverDelayMs": 250,
+  "httpTimeoutMs": 10000,
+  "replyTimeoutMs": 600000,
+  "lateReplyWatchMs": 3600000,
+  "replyPollIntervalMs": 5000,
+  "maxMetadataFetchRetries": 5,
+  "metadataRetryBaseMs": 500,
+  "metadataRetryMaxMs": 10000,
+  "maxReconcileRetries": 5,
+  "reconcileRetryBaseMs": 500,
+  "reconcileRetryMaxMs": 10000,
+  "maxReconcilePages": 10,
+  "maxReplySearchPages": 10,
+  "dedupeMaxEntries": 10000,
+  "lanes": [
+    {
+      "agentId": "doorbell-trial-claude",
+      "deliveryMode": "claude-channel",
+      "tmuxTarget": "doorbell-trial:0.0",
+      "enabled": false,
+      "expectedCommands": ["claude"],
+      "permissionBypassing": false,
+      "enforcedReadAndReplyOnly": true,
+      "agentKeyFile": "~/.config/hythe/credentials/doorbell-trial-claude.key",
+      "claudeChannel": {
+        "socketPath": "~/.local/state/hythe-wsl-direct-doorbell/channels/doorbell-trial-claude.sock",
+        "bindingRecordFile": "~/.local/state/hythe-wsl-direct-doorbell/channels/doorbell-trial-claude.launch.json",
+        "trialBundle": {
+          "settingsFile": "~/.config/hythe/doorbell-trial/settings.json",
+          "mcpConfigFile": "~/.config/hythe/doorbell-trial/mcp-config.json",
+          "launchScriptFile": "~/.config/hythe/doorbell-trial/launch-trial-lane.sh"
+        },
+        "timeoutMs": 5000
+      },
+      "limitsText": "Limits: read-and-reply trial lane (no shell, no file writes); cite messageId in your Hythe reply."
+    },
+    {
+      "agentId": "claude-hythe",
+      "deliveryMode": "unavailable",
+      "tmuxTarget": "claude-hythe:0.0",
+      "enabled": false,
+      "expectedCommands": ["claude"],
+      "permissionBypassing": true
+    },
+    {
+      "agentId": "codex-hythe",
+      "deliveryMode": "codex-queue",
+      "tmuxTarget": "codex-hythe:0.0",
+      "enabled": false,
+      "expectedCommands": ["codex"],
+      "permissionBypassing": true,
+      "codexQueue": {
+        "threadId": "REPLACE_WITH_VERIFIED_CODEX_THREAD_UUID"
+      }
+    },
+    {
+      "agentId": "agy-hythe",
+      "deliveryMode": "unavailable",
+      "tmuxTarget": "agy-hythe:0.0",
+      "enabled": false,
+      "expectedCommands": ["agy"],
+      "permissionBypassing": true
+    },
+    {
+      "agentId": "claude-portal",
+      "deliveryMode": "unavailable",
+      "tmuxTarget": "claude-portal:0.0",
+      "enabled": false,
+      "expectedCommands": ["claude"],
+      "permissionBypassing": true,
+      "limitsText": "Limits: read-and-reply only; ask Tomas first before installs/restarts/merges/deletes, Pavilion/n8n changes, external sends/posts, sudo, or printing secrets."
+    },
+    {
+      "agentId": "codex-portal",
+      "deliveryMode": "codex-queue",
+      "tmuxTarget": "codex-portal:0.0",
+      "enabled": false,
+      "expectedCommands": ["codex"],
+      "permissionBypassing": true,
+      "codexQueue": {
+        "threadId": "REPLACE_WITH_VERIFIED_CODEX_THREAD_UUID"
+      },
+      "limitsText": "Limits: read-and-reply only; ask Tomas first before installs/restarts/merges/deletes, Pavilion/n8n changes, external sends/posts, sudo, or printing secrets."
+    },
+    {
+      "agentId": "claude-ascend",
+      "deliveryMode": "unavailable",
+      "tmuxTarget": "ascend-site:0.0",
+      "enabled": false,
+      "expectedCommands": ["claude"],
+      "permissionBypassing": true,
+      "limitsText": "Limits: read-and-reply only; ask Tomas first before installs/restarts/merges/deletes, Pavilion/n8n changes, external sends/posts, sudo, or printing secrets."
+    },
+    {
+      "agentId": "codex-ascend",
+      "deliveryMode": "codex-queue",
+      "tmuxTarget": "ascend-site:1.0",
+      "enabled": false,
+      "expectedCommands": ["codex"],
+      "permissionBypassing": false,
+      "codexQueue": {
+        "threadId": "REPLACE_WITH_VERIFIED_CODEX_THREAD_UUID"
+      },
+      "limitsText": "Limits: read-and-reply trial lane (no shell, no file writes); cite messageId in your Hythe reply."
+    }
+  ]
+}

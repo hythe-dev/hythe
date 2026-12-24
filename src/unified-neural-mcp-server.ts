@@ -18,7 +18,7 @@ import { adaptLegacyBeginSessionArgs } from './unified-server/eng4/schemas.js';
 import { performBeginSession, performEndSession } from './unified-server/eng4/session.js';
 import { withDivergenceNotice } from './unified-server/eng4/divergence.js';
 import {
-  authMiddleware,
+  createAuthMiddleware,
   rateLimitMiddleware,
   messageRateLimitMiddleware,
   validateBody,
@@ -184,8 +184,12 @@ export class NeuralMCPServer {
     // SECURITY MIDDLEWARE - Phase 1 Implementation
     // ============================================================================
 
-    // Apply authentication to all routes except public paths
-    this.app.use(authMiddleware);
+    // Apply authentication to all routes except public paths (includes opt-in
+    // narrow per-agent-only auth when HYTHE_ENABLE_AGENT_ONLY_AUTH=1 + per-principal policy).
+    this.app.use(createAuthMiddleware({
+      agentCredentialStore: this.agentCredentialStore,
+      agentAuthMode: this.agentAuthMode,
+    }));
 
     // Independent per-agent proof. The existing key/JWT remains the tenant or
     // deployment credential; an agent credential can only narrow and bind it.
@@ -342,6 +346,18 @@ export class NeuralMCPServer {
         scopes: [...context.agentPrincipal.scopes],
         enforcementState: context.agentPrincipal.enforcementState,
         authMode: context.agentAuthMode,
+        authType: context.authType,
+        ...(context.agentPrincipal.allowedTools != null || context.agentPrincipal.allowAgentOnlyAuth
+          ? {
+              policy: {
+                allowAgentOnlyAuth: Boolean(context.agentPrincipal.allowAgentOnlyAuth),
+                allowedTools: context.agentPrincipal.allowedTools
+                  ? [...context.agentPrincipal.allowedTools]
+                  : null,
+                allowMessageHubWs: context.agentPrincipal.allowMessageHubWs !== false,
+              },
+            }
+          : {}),
         version: HYTHE_VERSION,
       });
     });
@@ -471,9 +487,10 @@ export class NeuralMCPServer {
     });
 
     // Direct HTTP API endpoints for all MCP tools
-    this.app.get('/api/tools', async (_req, res) => {
+    this.app.get('/api/tools', async (req, res) => {
       try {
-        const tools = await this._handleToolsList();
+        const context = (req as TenantRequest).requestContext || DEFAULT_REQUEST_CONTEXT;
+        const tools = await this._handleToolsList(context);
         res.json(tools);
       } catch (error) {
         res.status(500).json({ error: error instanceof Error ? error.message : 'Unknown error' });
@@ -486,6 +503,18 @@ export class NeuralMCPServer {
         const args = req.body;
         const context = (req as TenantRequest).requestContext || DEFAULT_REQUEST_CONTEXT;
         const result = await this._handleToolCall(toolName, args, context);
+        if (
+          result
+          && typeof result === 'object'
+          && (result as any).isError === true
+          && (result as any).structuredContent?.code === 'AGENT_TOOL_NOT_ALLOWED'
+        ) {
+          res.status(403).json({
+            error: (result as any).structuredContent.error || 'Agent authorization failed',
+            code: 'AGENT_TOOL_NOT_ALLOWED',
+          });
+          return;
+        }
         res.json(result);
       } catch (error) {
         if (error instanceof AgentAuthorizationError) {
@@ -555,7 +584,7 @@ export class NeuralMCPServer {
             break;
             
           case 'tools/list':
-            result = await this._handleToolsList();
+            result = await this._handleToolsList(mcpContext);
             break;
             
           case 'tools/call': {
@@ -567,11 +596,19 @@ export class NeuralMCPServer {
             result = { resources: [] };
             break;
 
-          case 'resources/templates/list':
+          case 'resources/templates/list': {
+            const allowedTools = mcpContext.agentPrincipal?.allowedTools ?? null;
+            const templates = allowedTools == null
+              ? ENG4_RESOURCE_TEMPLATES
+              : ENG4_RESOURCE_TEMPLATES.filter((t) => {
+                  if (t.name === 'engram-message') return allowedTools.includes('get_message_detail');
+                  return allowedTools.includes('resume');
+                });
             result = {
-              resourceTemplates: ENG4_RESOURCE_TEMPLATES.map((template) => ({ ...template })),
+              resourceTemplates: templates.map((template) => ({ ...template })),
             };
             break;
+          }
 
           case 'resources/read':
             result = this._handleResourceRead(String(params.uri ?? ''), mcpContext);
@@ -708,6 +745,7 @@ export class NeuralMCPServer {
           + `[${messageType}, ${actualMessage.length} chars]`
         );
 
+        const httpSelectionMode = to === '*' ? 'broadcast' : 'direct';
         const messageId = await this.memoryManager.storeMessage(
           senderAgentId,
           targetAgentId,
@@ -715,9 +753,12 @@ export class NeuralMCPServer {
           messageType,
           messagePriority,
           {
+            deliveryMode: httpSelectionMode,
             original: {
               requestedFrom: requestedSender,
               requestedTo: to,
+              selectionMode: httpSelectionMode,
+              broadcast: to === '*',
             },
             attribution: messageAttribution(reqContext, from, senderAgentId),
           },
@@ -1801,11 +1842,40 @@ export class NeuralMCPServer {
     return readEng4Resource(this.memoryManager.getDb(), context.tenantId, uri);
   }
 
-  private async _handleToolsList() {
+  private async _handleToolsList(context: RequestContext = DEFAULT_REQUEST_CONTEXT) {
     // v1 TOOL DIET (Step-3, TOOL-COMPATIBILITY-MAP.md): discovery is built
     // EXCLUSIVELY from the retained registry, read-only discovery registry,
     // and the two ENG-4 primitives —
-    // a retired tool can never linger in tools/list accidentally.
+    // a retired tool can never linger in discovery accidentally.
+    // HYT-47 Option B: When an authenticated principal has an explicit
+    // `allowedTools` policy, return ONLY those exact tools from the unified
+    // schemas; principals without a policy keep the exact default tool set.
+    const allowedTools = context.agentPrincipal?.allowedTools ?? null;
+    if (allowedTools != null) {
+      const eng4ByName = new Map(ENG4_TOOLS.map((tool) => [tool.name, tool]));
+      const restrictedTools: Array<{ name: string; description: string; inputSchema: unknown }> = [];
+      for (const toolName of allowedTools) {
+        const eng4 = eng4ByName.get(toolName);
+        if (eng4) {
+          restrictedTools.push({
+            name: eng4.name,
+            description: eng4.description,
+            inputSchema: eng4.inputSchema,
+          });
+          continue;
+        }
+        const unified = (UnifiedToolSchemas as Record<string, { name: string; description: string; inputSchema: unknown }>)[toolName];
+        if (unified) {
+          restrictedTools.push({
+            name: unified.name,
+            description: unified.description,
+            inputSchema: unified.inputSchema,
+          });
+        }
+      }
+      return { tools: restrictedTools };
+    }
+
     return {
       tools: [
         ...RETAINED_LEGACY_TOOLS.map((name) => ({
@@ -1860,6 +1930,11 @@ export class NeuralMCPServer {
 
   private async _handleToolCall(name: string, args: any = {}, context: RequestContext = DEFAULT_REQUEST_CONTEXT) {
     try {
+      // Capture raw caller keys before bindAgentInvocation injects bound actor fields (HYT-47 Option B).
+      const rawCallerKeys =
+        args != null && typeof args === 'object' && !Array.isArray(args)
+          ? Object.keys(args)
+          : null;
       args = bindAgentInvocation(name, args, context, this.agentCredentialStore);
       const agent = args.agentId || args.from || this.agentId;
       const tenantId = context.tenantId;
@@ -3884,6 +3959,166 @@ export class NeuralMCPServer {
           };
         }
 
+        case 'reply_to_ring': {
+          // HYT-47 Option B: Reject ANY caller-supplied field outside `{ messageId, body }`
+          // (blocks `to`, `recipient`, `from`, `broadcast`, `wakeTarget`, `toCapabilities`, etc.).
+          if (rawCallerKeys) {
+            for (const key of rawCallerKeys) {
+              if (key !== 'messageId' && key !== 'body') {
+                return {
+                  content: [{
+                    type: 'text',
+                    text: JSON.stringify({
+                      error: 'validation_error',
+                      code: 'UNEXPECTED_ARGUMENT',
+                      field: key,
+                      message: `reply_to_ring accepts only messageId and body; "${key}" is forbidden. Nothing was sent.`,
+                    }),
+                  }],
+                  isError: true,
+                };
+              }
+            }
+          }
+
+          const ringMessageId = typeof args.messageId === 'string' ? args.messageId.trim() : '';
+          const body = typeof args.body === 'string' ? args.body.trim() : '';
+          if (!ringMessageId || ringMessageId.length > 128 || !/^[A-Za-z0-9_.:-]+$/.test(ringMessageId)) {
+            return {
+              content: [{
+                type: 'text',
+                text: JSON.stringify({
+                  error: 'validation_error',
+                  code: 'INVALID_MESSAGE_ID',
+                  field: 'messageId',
+                  message: 'messageId must be a non-empty safe identifier (1-128 chars). Nothing was sent.',
+                }),
+              }],
+              isError: true,
+            };
+          }
+          if (!body) {
+            return {
+              content: [{
+                type: 'text',
+                text: JSON.stringify({
+                  error: 'validation_error',
+                  code: 'EMPTY_BODY',
+                  field: 'body',
+                  message: 'body must be a non-empty string. Nothing was sent.',
+                }),
+              }],
+              isError: true,
+            };
+          }
+          const bodyLength = MemoryManager.contentLength(body);
+          if (bodyLength > MAX_CONTENT_CHARS) {
+            return {
+              content: [{
+                type: 'text',
+                text: JSON.stringify({
+                  error: 'validation_error',
+                  code: 'CONTENT_TOO_LONG',
+                  field: 'body',
+                  limit: MAX_CONTENT_CHARS,
+                  actual: bodyLength,
+                  unit: 'characters (Unicode code points)',
+                  message: `body is ${bodyLength} characters; the limit is ${MAX_CONTENT_CHARS}. Nothing was sent.`,
+                }),
+              }],
+              isError: true,
+            };
+          }
+
+          const laneAgentId = context.agentPrincipal?.agentId ?? (typeof args.agentId === 'string' ? args.agentId : '');
+          if (!laneAgentId || this.memoryManager.resolveMailboxAddress(laneAgentId, tenantId) !== laneAgentId) {
+            throw new AgentAuthorizationError('AGENT_ID_REQUIRED', 'reply_to_ring requires a valid bound agent identity', 401);
+          }
+
+          const sanitize = MemoryManager.sanitizeContent(body);
+          if (!sanitize.safe) {
+            this.memoryManager.auditLog('reply_to_ring', laneAgentId, body, ringMessageId, true, sanitize.reason);
+            this.notificationPort.send(`⚠️ Neural write flagged — agent: ${laneAgentId}, operation: reply_to_ring, reason: ${sanitize.reason}`).catch(() => {});
+            throw new Error(`Content flagged by sanitizer: ${sanitize.reason}`);
+          }
+
+          const attribution = messageAttribution(context, laneAgentId, laneAgentId);
+          const replyRes = this.memoryManager.replyToRing({
+            tenantId,
+            laneAgentId,
+            ringMessageId,
+            body,
+            attribution,
+            context,
+          });
+
+          if (!replyRes.ok) {
+            return {
+              content: [{
+                type: 'text',
+                text: JSON.stringify({
+                  error: replyRes.code.toLowerCase(),
+                  code: replyRes.code,
+                  ringMessageId,
+                  ...(replyRes.replyMessageId ? { replyMessageId: replyRes.replyMessageId } : {}),
+                  ...(replyRes.repliedAt ? { repliedAt: replyRes.repliedAt } : {}),
+                  message: replyRes.message,
+                }),
+              }],
+              isError: true,
+            };
+          }
+
+          // Post-commit best-effort audit & real-time notification (never rolls back committed reply).
+          let delivery: { deliveryStatus: 'queued' | 'delivered'; clientsNotified: number } = {
+            deliveryStatus: 'queued',
+            clientsNotified: 0,
+          };
+          try {
+            this.memoryManager.auditLog('reply_to_ring', laneAgentId, replyRes.replyContent, replyRes.originalSender);
+            delivery = await this.simulateRealTimeDelivery(replyRes.messageData, replyRes.replyMessageId);
+            await this.publishEventToUnified('ai.message.sent', {
+              messageId: replyRes.replyMessageId,
+              from: laneAgentId,
+              to: replyRes.originalSender,
+              messageType: 'response',
+              priority: 'normal',
+              realTimeDelivered: delivery.deliveryStatus === 'delivered',
+              clientsNotified: delivery.clientsNotified,
+            });
+          } catch (notifyErr) {
+            console.warn('⚠️ reply_to_ring post-commit notification warning:', notifyErr);
+          }
+
+          return {
+            content: [{
+              type: 'text',
+              text: JSON.stringify({
+                status: 'sent',
+                ringMessageId,
+                recipients: [replyRes.originalSender],
+                sentCount: 1,
+                messageIds: [{
+                  to: replyRes.originalSender,
+                  messageId: replyRes.replyMessageId,
+                  ...delivery,
+                }],
+                selection: {
+                  mode: 'reply_to_ring',
+                  capabilities: [],
+                  excludeSelf: true,
+                },
+                delivery: {
+                  persisted: 1,
+                  delivered: delivery.deliveryStatus === 'delivered' ? 1 : 0,
+                  queued: delivery.deliveryStatus === 'queued' ? 1 : 0,
+                  clientsNotified: delivery.clientsNotified,
+                },
+              }, null, 2),
+            }],
+          };
+        }
+
         // === AI AGENT COMMUNICATION ===
         case 'send_ai_message': {
           // Field report dc041e5c K2: a misnamed to/from must fail with the
@@ -4007,6 +4242,16 @@ export class NeuralMCPServer {
           // sender. Recorded on every row, broadcast and capability sends too.
           const attribution = messageAttribution(context, args.from, senderAgentId);
 
+          // Authoritative direct-vs-fan-out provenance (HYT-47 Fix Round 1 Finding 4 + Fix Round 2 R2):
+          // Single server-derived selection decision shared across routing, provenance, wake gating, and receipt.
+          // Unused capability selectors supplied alongside an explicit `to` are NOT recorded as fan-out.
+          const selectionMode: 'direct' | 'broadcast' | 'capabilities' =
+            !broadcast && explicitTarget
+              ? 'direct'
+              : broadcast
+                ? 'broadcast'
+                : 'capabilities';
+
           const results: { to: string; messageId: string; deliveryStatus: 'queued' | 'delivered'; clientsNotified: number }[] = [];
 
           for (const targetAgentId of recipients) {
@@ -4020,9 +4265,15 @@ export class NeuralMCPServer {
               deliveryStatus: 'queued',
               tenantId,
               metadata: {
+                deliveryMode: selectionMode,
                 original: {
                   requestedFrom: requestedSenderAgentId,
                   requestedTo: explicitTarget || null,
+                  selectionMode,
+                  broadcast: selectionMode === 'broadcast',
+                  ...(selectionMode === 'capabilities' && capSelector && capSelector.length > 0
+                    ? { capabilities: [...capSelector] }
+                    : {}),
                 },
                 attribution,
               }
@@ -4038,7 +4289,7 @@ export class NeuralMCPServer {
               tenantId,
               context,
               Array.isArray(args.supersedes) ? args.supersedes : [],
-              !broadcast && !capSelector?.length ? args.wakeTarget : undefined
+              selectionMode === 'direct' ? args.wakeTarget : undefined
             );
             // NE-S6b: Audit log
             this.memoryManager.auditLog('send_ai_message', senderAgentId, content, targetAgentId);
@@ -4067,8 +4318,8 @@ export class NeuralMCPServer {
                   sentCount: results.length,
                   messageIds: results,
                   selection: {
-                    mode: broadcast ? 'broadcast' : (capSelector?.length ? 'capabilities' : 'direct'),
-                    capabilities: capSelector || [],
+                    mode: selectionMode,
+                    capabilities: selectionMode === 'capabilities' ? (capSelector || []) : [],
                     excludeSelf
                   },
                   delivery: {

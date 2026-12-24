@@ -602,8 +602,10 @@ function handleStdioLine(line) {
           // Server initialized, but we already responded to Claude Desktop
           process.stderr.write(`[MCP STDIO Bridge] Server initialized successfully\n`);
 
-          // Auto-register this bridge identity
-          registerCurrentAgent({ source: 'auto-init' });
+          // Auto-register this bridge identity unless disabled for restricted lanes (HYT-47 Option B)
+          if (process.env.HYTHE_DISABLE_AUTO_REGISTER !== '1') {
+            registerCurrentAgent({ source: 'auto-init' });
+          }
         });
       });
       req.on('error', (error) => {

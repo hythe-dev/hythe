@@ -3024,6 +3024,246 @@ export class MemoryManager {
   }
 
   /**
+   * HYT-47 Option B: Transactional one-reply-per-ring storage in ONE `BEGIN IMMEDIATE`
+   * SQLite transaction backed by `ring_replies` PRIMARY KEY `(tenant_id, lane_agent_id, ring_message_id)`.
+   *
+   * Guarantees:
+   * - Ring must exist in `ai_messages` for `tenantId`, be addressed directly to `laneAgentId`
+   *   (not broadcast), be active (not archived or superseded), and come from a valid non-self sender.
+   * - Recipient is forced server-side to the original sender (`originalSender`).
+   * - Zero `wakeOutbox.enqueue(...)` (no `wakeTarget`) and no broadcast.
+   * - Both `ai_messages` insert and `ring_replies` insert commit atomically in ONE transaction,
+   *   so client timeouts, crashes, concurrent calls, or post-commit errors can NEVER create a
+   *   second reply for the same ring.
+   */
+  replyToRing(input: {
+    tenantId: string;
+    laneAgentId: string;
+    ringMessageId: string;
+    body: string;
+    attribution: unknown;
+    context?: RequestContext;
+  }):
+    | {
+        ok: true;
+        replyMessageId: string;
+        originalSender: string;
+        replyContent: string;
+        repliedAt: string;
+        messageData: {
+          from: string;
+          to: string;
+          content: string;
+          messageType: 'response';
+          priority: 'normal';
+          timestamp: string;
+          deliveryStatus: 'queued';
+          tenantId: string;
+          metadata: Record<string, unknown>;
+        };
+      }
+    | {
+        ok: false;
+        code:
+          | 'RING_NOT_FOUND'
+          | 'RING_BROADCAST_NOT_REPLYABLE'
+          | 'RING_PROVENANCE_AMBIGUOUS'
+          | 'RING_NOT_ACTIVE'
+          | 'RING_INVALID_SENDER'
+          | 'RING_ALREADY_REPLIED';
+        message: string;
+        replyMessageId?: string;
+        repliedAt?: string;
+      } {
+    const { tenantId, laneAgentId, ringMessageId, body, attribution, context } = input;
+    this.ensureSummaryColumn();
+    this.ensureMessageSupersessionColumns();
+    this.ensureMessageDeliveryColumn();
+
+    const fromActorType = context?.authType || null;
+    const fromActorId = context?.agentPrincipal?.credentialId || context?.userId || context?.apiKeyId || null;
+    const canonicalLane = this.resolveMailboxAddress(laneAgentId, tenantId) || laneAgentId;
+    const laneAliases = new Set(this.getMailboxAliases(canonicalLane, tenantId));
+    laneAliases.add(laneAgentId);
+
+    const tx = this.db.transaction(() => {
+      const ringRow = this.db.prepare(
+        `SELECT id, from_agent, to_agent, message_type, archived_at, superseded_by, superseded_at, metadata
+         FROM ai_messages
+         WHERE id = ? AND tenant_id = ?`,
+      ).get(ringMessageId, tenantId) as any;
+
+      if (!ringRow) {
+        return {
+          ok: false as const,
+          code: 'RING_NOT_FOUND' as const,
+          message: `Ring message not found or not addressed to principal ${laneAgentId}: ${ringMessageId}`,
+        };
+      }
+
+      if (ringRow.to_agent === '*') {
+        return {
+          ok: false as const,
+          code: 'RING_BROADCAST_NOT_REPLYABLE' as const,
+          message: `Broadcast or capability fan-out message ${ringMessageId} cannot be answered via reply_to_ring`,
+        };
+      }
+
+      const ringToCanonical = this.resolveMailboxAddress(ringRow.to_agent, tenantId);
+      if (!laneAliases.has(ringRow.to_agent) && ringToCanonical !== canonicalLane) {
+        // Uniform error code (HYT-47 Fix Round 1 Item 9): do not disclose whether a
+        // message ID exists in another agent's mailbox within the same tenant.
+        return {
+          ok: false as const,
+          code: 'RING_NOT_FOUND' as const,
+          message: `Ring message not found or not addressed to principal ${laneAgentId}: ${ringMessageId}`,
+        };
+      }
+
+      if (ringRow.archived_at != null || ringRow.superseded_by != null || ringRow.superseded_at != null) {
+        return {
+          ok: false as const,
+          code: 'RING_NOT_ACTIVE' as const,
+          message: `Ring message ${ringMessageId} is archived or superseded`,
+        };
+      }
+
+      const originalSender = this.resolveMailboxAddress(ringRow.from_agent, tenantId);
+      if (!originalSender || originalSender === '*' || originalSender === canonicalLane || laneAliases.has(originalSender)) {
+        return {
+          ok: false as const,
+          code: 'RING_INVALID_SENDER' as const,
+          message: `Ring message ${ringMessageId} does not have a valid non-self sender`,
+        };
+      }
+
+      // HYT-47 Fix Round 1 Finding 4 + Fix Round 2 R1/R2:
+      // Authoritative direct-vs-fan-out provenance check.
+      // 1. Explicit broadcast/capability fan-out markers -> RING_BROADCAST_NOT_REPLYABLE.
+      // 2. Any row lacking an authoritative `deliveryMode === 'direct'` (including ALL legacy
+      //    pre-Option-B rows, even if `original.requestedTo` named this lane, because main 61d3c769
+      //    retained `original.requestedTo` on mixed `to + broadcast: true` fan-outs) ->
+      //    conservatively refused as RING_PROVENANCE_AMBIGUOUS.
+      // 3. Authoritative `deliveryMode === 'direct'` (produced by the actual explicit-recipient
+      //    routing branch) is admitted even if an ignored capability selector existed in the request.
+      let ringMeta: any = null;
+      if (typeof ringRow.metadata === 'string' && ringRow.metadata.trim()) {
+        try {
+          ringMeta = JSON.parse(ringRow.metadata);
+        } catch {
+          ringMeta = null;
+        }
+      }
+      const deliveryMode = ringMeta?.deliveryMode ?? ringMeta?.original?.selectionMode;
+      const requestedTo = ringMeta?.original?.requestedTo;
+      if (
+        deliveryMode === 'broadcast'
+        || deliveryMode === 'capabilities'
+        || ringMeta?.original?.broadcast === true
+        || requestedTo === '*'
+      ) {
+        return {
+          ok: false as const,
+          code: 'RING_BROADCAST_NOT_REPLYABLE' as const,
+          message: `Broadcast or capability fan-out message ${ringMessageId} cannot be answered via reply_to_ring`,
+        };
+      }
+      if (deliveryMode !== 'direct') {
+        return {
+          ok: false as const,
+          code: 'RING_PROVENANCE_AMBIGUOUS' as const,
+          message: `Ring message ${ringMessageId} lacks authoritative direct-recipient provenance and cannot be answered via reply_to_ring`,
+        };
+      }
+
+      const existingReply = this.db.prepare(
+        `SELECT reply_message_id, replied_at
+         FROM ring_replies
+         WHERE tenant_id = ? AND lane_agent_id = ? AND ring_message_id = ?`,
+      ).get(tenantId, canonicalLane, ringMessageId) as { reply_message_id: string; replied_at: string } | undefined;
+
+      if (existingReply) {
+        return {
+          ok: false as const,
+          code: 'RING_ALREADY_REPLIED' as const,
+          message: `Ring message ${ringMessageId} already has a committed reply`,
+          replyMessageId: existingReply.reply_message_id,
+          repliedAt: existingReply.replied_at,
+        };
+      }
+
+      const replyMessageId = uuidv4();
+      const repliedAt = new Date().toISOString();
+      const replyContent = body.includes(ringMessageId) ? body : `[Re: ${ringMessageId}] ${body}`;
+      const summary = MemoryManager.generateSummary(replyContent);
+      const storedMetadata = {
+        deliveryMode: 'direct',
+        original: {
+          requestedFrom: laneAgentId,
+          requestedTo: originalSender,
+          selectionMode: 'direct',
+          broadcast: false,
+          replyToRingMessageId: ringMessageId,
+        },
+        attribution,
+        deliveryStatus: 'queued',
+      };
+
+      // Single atomic transaction: BOTH ai_messages row AND ring_replies unique row commit together
+      // (and ZERO wakeOutbox.enqueue — no wakeTarget!).
+      this.db.prepare(
+        `INSERT INTO ai_messages
+         (id, from_agent, from_source, to_agent, content, message_type, priority, metadata, tenant_id, from_actor_type, from_actor_id, summary)
+         VALUES (?, ?, 'direct', ?, ?, 'response', 'normal', ?, ?, ?, ?, ?)`,
+      ).run(
+        replyMessageId,
+        canonicalLane,
+        originalSender,
+        replyContent,
+        JSON.stringify(storedMetadata),
+        tenantId,
+        fromActorType,
+        fromActorId,
+        summary,
+      );
+
+      this.db.prepare(
+        `INSERT INTO ring_replies
+         (tenant_id, lane_agent_id, ring_message_id, original_sender, reply_message_id, replied_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      ).run(
+        tenantId,
+        canonicalLane,
+        ringMessageId,
+        originalSender,
+        replyMessageId,
+        repliedAt,
+      );
+
+      return {
+        ok: true as const,
+        replyMessageId,
+        originalSender,
+        replyContent,
+        repliedAt,
+        messageData: {
+          from: canonicalLane,
+          to: originalSender,
+          content: replyContent,
+          messageType: 'response' as const,
+          priority: 'normal' as const,
+          timestamp: repliedAt,
+          deliveryStatus: 'queued' as const,
+          tenantId,
+          metadata: storedMetadata,
+        },
+      };
+    });
+
+    return tx.immediate();
+  }
+
+  /**
    * Get messages for an agent from the dedicated ai_messages table.
    * Falls back to shared_memory search if ai_messages table doesn't exist.
    */
