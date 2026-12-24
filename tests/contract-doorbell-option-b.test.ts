@@ -1477,7 +1477,25 @@ describe('HYT-47 Option B: real-server agent-only auth, tool allowlist, reply_to
   });
 
   describe('legacy main 61d3c769 mixed-broadcast DB handoff regression (Fix Round 2 R1)', () => {
+    const LEGACY_BASELINE_COMMIT = '61d3c769caf7d45d0e7f616dcc05d74b28ef765d';
+
     it('refuses a real historical to + broadcast:true row created by main 61d3c769 (and legacy direct rows lacking deliveryMode) while admitting new direct rows', async () => {
+      // Fail loudly with a clear diagnostic when the historical baseline commit is unavailable
+      // (e.g. shallow clone without fetch-depth: 0 or stripped source archive). NEVER skip silently.
+      try {
+        execFileSync('git', ['-C', REPO_ROOT, 'cat-file', '-e', `${LEGACY_BASELINE_COMMIT}^{commit}`], {
+          stdio: 'pipe',
+        });
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new Error(
+          `Historical baseline commit ${LEGACY_BASELINE_COMMIT} is unavailable in ${REPO_ROOT} `
+          + `(shallow checkout or source archive). This regression test requires full Git history `
+          + `(e.g. actions/checkout with fetch-depth: 0) or an explicit fetch of `
+          + `${LEGACY_BASELINE_COMMIT}. Underlying git error: ${detail}`,
+        );
+      }
+
       const scratch = mkdtempSync(join(tmpdir(), 'hythe-optb-r1-61d3c769-'));
       const oldDir = join(scratch, 'main-61d3c769');
       const dbPath = join(scratch, 'handoff.db');
@@ -1486,13 +1504,12 @@ describe('HYT-47 Option B: real-server agent-only auth, tool allowlist, reply_to
       let candidateHttp: HttpServer | null = null;
 
       try {
-        // 1. Export exact main 61d3c769 into throwaway scratch and build it
+        // 1. Export exact main 61d3c769 into throwaway scratch and build it (uses existing CI node_modules; zero network installs)
         execFileSync('mkdir', ['-p', oldDir]);
-        execFileSync(
-          'bash',
-          ['-c', `git -C "${REPO_ROOT}" archive 61d3c769 | tar -x -C "${oldDir}"`],
-          { stdio: 'pipe' },
-        );
+        const archiveBuf = execFileSync('git', ['-C', REPO_ROOT, 'archive', LEGACY_BASELINE_COMMIT], {
+          maxBuffer: 64 * 1024 * 1024,
+        });
+        execFileSync('tar', ['-x', '-C', oldDir], { input: archiveBuf, stdio: ['pipe', 'pipe', 'pipe'] });
         symlinkSync(join(REPO_ROOT, 'node_modules'), join(oldDir, 'node_modules'));
         execFileSync(join(REPO_ROOT, 'node_modules/.bin/tsc'), ['-p', join(oldDir, 'tsconfig.json')], {
           cwd: oldDir,

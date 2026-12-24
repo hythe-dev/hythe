@@ -17,9 +17,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      # Full history is required because tests/contract-doorbell-option-b.test.ts
+      # archives and builds historical baseline 61d3c769caf7d45d0e7f616dcc05d74b28ef765d
+      # to prove pre-Option-B legacy mixed-broadcast refusal.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 20.9.0

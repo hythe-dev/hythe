@@ -136,9 +136,17 @@ attestation before accepting `reply_to_ring(messageId, body)`.
      `RING_PROVENANCE_AMBIGUOUS`. This tradeoff is acceptable because `doorbell-trial-claude` is a
      new dedicated trial lane with no pre-Option-B backlog, and every new direct message after
      deploy carries authoritative `deliveryMode: 'direct'`.
-  4. the reply recipient is forced to `original.from_agent` (never caller-chosen), `wakeTarget` is
+  4. **Release / Compatibility Note (`send_ai_message` unified `selectionMode`):** When an
+     otherwise authorized sender calls `send_ai_message` combining an explicit direct target
+     (`to: <agent>`), an unused capability selector (`toCapabilities` or `capabilities`), and an
+     explicit `wakeTarget`, unified `selectionMode === 'direct'` now allows that wake to enqueue
+     (where intermediate commit `c0774f97` suppressed it), and the tool receipt reports
+     `selection.mode: "direct"` with `selection.capabilities: []` instead of `"capabilities"`.
+     The restricted six-tool lane cannot invoke `send_ai_message`, and `reply_to_ring` never
+     enqueues a wake.
+  5. the reply recipient is forced to `original.from_agent` (never caller-chosen), `wakeTarget` is
      never permitted (zero `wake_outbox` enqueue), and
-  5. `ring_replies` `PRIMARY KEY (tenant_id, lane_agent_id, ring_message_id)` guarantees at most
+  6. `ring_replies` `PRIMARY KEY (tenant_id, lane_agent_id, ring_message_id)` guarantees at most
      one committed reply per message even across timeouts, crashes, or concurrent retries.
 
 **Reasoning & Tradeoffs:**
