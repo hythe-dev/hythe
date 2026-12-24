@@ -26,6 +26,25 @@
         "HYTHE_AGENT_KEY_FILE=/home/tomcat65/.config/hythe/credentials/doorbell-trial-claude.key",
         "/home/tomcat65/.claude/bin/start-hythe-mcp.sh"
       ]
+    },
+    "hythe-doorbell-channel": {
+      "command": "/usr/bin/env",
+      "args": [
+        "node",
+        "/home/tomcat65/projects/hythe/clients/wsl-direct-doorbell/dist/claude-channel-server.js",
+        "--agent-id",
+        "doorbell-trial-claude",
+        "--socket",
+        "/home/tomcat65/.local/state/hythe-wsl-direct-doorbell/channels/doorbell-trial-claude.sock",
+        "--binding-token-file",
+        "/home/tomcat65/.config/hythe/doorbell-trial/channel-binding.token",
+        "--settings-file",
+        "/home/tomcat65/.config/hythe/doorbell-trial/settings.json",
+        "--mcp-config-file",
+        "/home/tomcat65/.config/hythe/doorbell-trial/mcp-config.json",
+        "--launch-script-file",
+        "/home/tomcat65/.config/hythe/doorbell-trial/launch-trial-lane.sh"
+      ]
     }
   }
 }

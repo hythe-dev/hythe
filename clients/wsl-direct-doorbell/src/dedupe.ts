@@ -7,27 +7,61 @@ interface DedupeFileFormat {
   entries: Record<string, DedupeRecord>;
 }
 
-const MAX_ENTRIES = 10_000;
-const RETENTION_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+export const DEFAULT_DEDUPE_MAX_ENTRIES = 10_000;
+export const DEFAULT_DEDUPE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+
+export interface DurableDedupeOptions {
+  /** Minimum age before a terminal (`replied` / `no_reply`) entry may be time-pruned (default: 30d). */
+  retentionMs?: number;
+  /**
+   * Minimum freshness protection window (`maxMessageAgeMs + maxFutureSkewMs`).
+   * Even under capacity pressure (`entries.size > maxEntries`), NO entry younger than
+   * `protectedFreshnessMs` may be evicted — guaranteeing a still-eligible ID can never be re-delivered.
+   */
+  protectedFreshnessMs?: number;
+  /** Soft capacity threshold for pruning already-stale `replied` / `no_reply` entries (default: 10000). */
+  maxEntries?: number;
+}
 
 export function makeDedupeKey(tenantId: string, laneId: string, messageId: string): string {
   return `${tenantId}:${laneId}:${messageId}`;
 }
 
+function isPermanentProtectedStatus(status: DedupeStatus): boolean {
+  // F7 invariant: `unclear`, `in_progress`, and `awaiting_reply` tombstones are NEVER evicted
+  // by age OR capacity. Only already-stale `replied` / `no_reply` entries can ever be pruned.
+  return status === 'unclear' || status === 'in_progress' || status === 'awaiting_reply';
+}
+
 /**
  * Durable deduplication + delivery/reply state store persisted atomically to disk.
  * - Composite key: `${tenantId}:${laneId}:${messageId}`.
- * - Writes `in_progress` durably BEFORE attempting delivery.
+ * - Writes `in_progress` durably (`tmp` + `fsync` + `rename`, mode `0600`) BEFORE delivery.
  * - On restart, any leftover `in_progress` entry is promoted to `unclear` and NEVER resent.
- * - Tracks `awaiting_reply` -> `replied` | `no_reply` without ever resending.
+ * - Retention invariant (F7):
+ *   1. `unclear`, `in_progress`, and `awaiting_reply` entries are NEVER evicted by age or cap.
+ *   2. `replied` and `no_reply` entries are NEVER evicted while `nowMs - updatedAt <= protectedFreshnessMs`
+ *      (`maxMessageAgeMs + maxFutureSkewMs`), and time-pruning uses `Math.max(retentionMs, protectedFreshnessMs + 1d)`.
+ *   3. If non-evictable entries exceed `maxEntries`, soft overflow is preserved rather than
+ *      dropping a no-resend tombstone or still-eligible entry (`capacityProtectedOverflow` reports it).
  */
 export class DurableDedupeStore {
   private readonly filePath: string;
+  private readonly retentionMs: number;
+  private readonly protectedFreshnessMs: number;
+  private readonly maxEntries: number;
   private entries: Map<string, DedupeRecord> = new Map();
   private unclearPromotedOnLoad = 0;
+  private lastCapacityOverflowProtected = 0;
 
-  constructor(filePath: string) {
+  constructor(filePath: string, opts: DurableDedupeOptions = {}) {
     this.filePath = path.resolve(filePath);
+    this.protectedFreshnessMs = Math.max(0, opts.protectedFreshnessMs ?? 960_000);
+    this.retentionMs = Math.max(
+      opts.retentionMs ?? DEFAULT_DEDUPE_RETENTION_MS,
+      this.protectedFreshnessMs + 24 * 60 * 60 * 1000,
+    );
+    this.maxEntries = Math.max(1, opts.maxEntries ?? DEFAULT_DEDUPE_MAX_ENTRIES);
     this.load();
   }
 
@@ -37,6 +71,10 @@ export class DurableDedupeStore {
 
   public getUnclearPromotedOnLoad(): number {
     return this.unclearPromotedOnLoad;
+  }
+
+  public getLastCapacityOverflowProtected(): number {
+    return this.lastCapacityOverflowProtected;
   }
 
   public get(tenantId: string, laneId: string, messageId: string): DedupeRecord | undefined {
@@ -148,6 +186,7 @@ export class DurableDedupeStore {
       repliedAt: nowMs,
     };
     this.entries.set(key, rec);
+    this.prune(nowMs);
     this.save();
     return { ...rec };
   }
@@ -168,26 +207,39 @@ export class DurableDedupeStore {
       reason: 'reply_timeout',
     };
     this.entries.set(key, rec);
+    this.prune(nowMs);
     this.save();
     return { ...rec };
   }
 
   private prune(nowMs: number): void {
-    const cutoff = nowMs - RETENTION_MS;
+    const timeCutoff = nowMs - this.retentionMs;
+    const freshnessCutoff = nowMs - this.protectedFreshnessMs;
+
+    // 1. Time-based pruning: ONLY evict terminal `replied`/`no_reply` older than `retentionMs`.
+    //    `unclear`, `in_progress`, and `awaiting_reply` are NEVER evicted.
     for (const [key, entry] of this.entries) {
-      if (entry.status !== 'awaiting_reply' && entry.updatedAt < cutoff) {
+      if (!isPermanentProtectedStatus(entry.status) && entry.updatedAt < timeCutoff) {
         this.entries.delete(key);
       }
     }
-    if (this.entries.size > MAX_ENTRIES) {
-      const sorted = Array.from(this.entries.entries())
-        .filter(([, e]) => e.status !== 'awaiting_reply')
+
+    // 2. Capacity pruning: ONLY evict `replied`/`no_reply` entries that are ALSO strictly older
+    //    than `protectedFreshnessMs` (guaranteed to fail the freshness gate even if re-seen).
+    //    Never evict `unclear` tombstones or still-fresh entries.
+    if (this.entries.size > this.maxEntries) {
+      const evictable = Array.from(this.entries.entries())
+        .filter(([, e]) => !isPermanentProtectedStatus(e.status) && e.updatedAt < freshnessCutoff)
         .sort((a, b) => a[1].updatedAt - b[1].updatedAt);
-      const dropCount = this.entries.size - MAX_ENTRIES;
-      for (let i = 0; i < Math.min(dropCount, sorted.length); i++) {
-        this.entries.delete(sorted[i][0]);
+
+      const dropCount = this.entries.size - this.maxEntries;
+      for (let i = 0; i < Math.min(dropCount, evictable.length); i++) {
+        this.entries.delete(evictable[i][0]);
       }
     }
+
+    this.lastCapacityOverflowProtected =
+      this.entries.size > this.maxEntries ? this.entries.size : 0;
   }
 
   private load(): void {

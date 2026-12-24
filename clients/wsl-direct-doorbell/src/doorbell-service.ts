@@ -5,9 +5,9 @@ import { evaluateRingGate, formatRingLine } from './gate.js';
 import { LaneHubClient, type IncomingHubEvent } from './hub-client.js';
 import { HytheHttpClient, type HytheHttpAuth } from './hythe-http.js';
 import { StructuredLogger } from './logger.js';
-import { TmuxController } from './pane.js';
 import { LaneRateLimiter } from './rate-limit.js';
 import { readProtectedSecretFile } from './secrets.js';
+import { loadAndVerifyTrialLaneBundle } from './trial-enforcement.js';
 import type { DoorbellConfig, LaneConfig, PendingRing } from './types.js';
 
 interface LaneRuntime {
@@ -21,27 +21,35 @@ interface LaneRuntime {
   pending: PendingRing[];
   inFlightIds: Set<string>;
   processing: boolean;
+  processingPromise: Promise<void> | null;
   pollTimer: NodeJS.Timeout | null;
 }
 
 export interface DirectDoorbellHooks {
   /** Optional clock provider for deterministic tests (sleep/clock-jump, staleness, reply timeout). */
   nowFn?: () => number;
-  /** Optional hook invoked right before `Enter` in tmux fallback (for interruption tests). */
-  beforeTmuxEnterHook?: (lane: LaneConfig) => Promise<void> | void;
+  /** Optional test hook invoked immediately AFTER `in_progress` is fsync'd and BEFORE `adapter.deliver`. */
+  afterMarkInProgressHook?: (laneId: string, messageId: string) => Promise<void> | void;
+  /** Optional test hook invoked immediately AFTER `awaiting_reply` is fsync'd. */
+  afterMarkAwaitingReplyHook?: (laneId: string, messageId: string) => Promise<void> | void;
 }
 
 /**
- * Direct Doorbell Service for WS01 WSL lanes (Exchange 2).
+ * Direct Doorbell Service for WS01 WSL lanes (Rev 3).
  * - Outbound WebSocket only (zero listening ports).
- * - On EVERY connect: buffers incoming WS events, runs ONE catch-up reconcile read,
+ * - NO tmux typing delivery path (removed in F1). Supports ONLY native `claude-channel`
+ *   (authenticated Unix socket to verified restricted trial bundle, zero permission relay)
+ *   and `codex-queue` (`codex queue --thread`, never `--resume`).
+ * - On EVERY connect: buffers incoming WS events, runs ONE bounded paginated catch-up
+ *   reconcile pass (reporting overflow explicitly rather than silently truncating),
  *   then drains buffered events through durable dedupe (`tenant + lane + messageId`).
  * - Pre-delivery recheck: tenant, target lane, credential-proven allowed sender,
  *   messageType task/query, direct send (not broadcast/forwarded), fresh, and active.
- * - Marks `in_progress` durably BEFORE delivery; unclear/interrupted deliveries become
- *   `unclear` and are NEVER resent automatically.
- * - Tracks ring -> reply state on Hythe (citing messageId); marks `no_reply` after
- *   `replyTimeoutMs` without resending.
+ * - Marks `in_progress` durably BEFORE delivery; unclear/interrupted/crashed deliveries
+ *   become `unclear` tombstones that are NEVER evicted and NEVER auto-resent.
+ * - Tracks ring -> reply state on Hythe with paginated, credential-attributed proof;
+ *   marks `no_reply` after `replyTimeoutMs` without resending.
+ * - Orderly `stop()` awaits in-flight delivery completion so persistence boundaries finish cleanly.
  */
 export class DirectDoorbellService {
   private readonly cfg: DoorbellConfig;
@@ -49,12 +57,13 @@ export class DirectDoorbellService {
   private readonly dedupe: DurableDedupeStore;
   private readonly rateLimiter: LaneRateLimiter;
   private readonly httpClient: HytheHttpClient;
-  private readonly tmux: TmuxController;
   private readonly nowFn: () => number;
+  private readonly hooks: DirectDoorbellHooks;
   private readonly runtimes: Map<string, LaneRuntime> = new Map();
   private apiKey = '';
   private replyWatcherTimer: NodeJS.Timeout | null = null;
   private replyCheckInFlight = false;
+  private replyCheckPromise: Promise<void> | null = null;
   private started = false;
   private stopped = false;
 
@@ -62,10 +71,13 @@ export class DirectDoorbellService {
     this.cfg = cfg;
     this.logger = logger ?? new StructuredLogger({ logFile: cfg.logFile });
     this.nowFn = hooks?.nowFn ?? (() => Date.now());
-    this.dedupe = new DurableDedupeStore(cfg.dedupeFile);
+    this.hooks = hooks ?? {};
+    this.dedupe = new DurableDedupeStore(cfg.dedupeFile, {
+      protectedFreshnessMs: cfg.maxMessageAgeMs + cfg.maxFutureSkewMs,
+      maxEntries: cfg.dedupeMaxEntries,
+    });
     this.rateLimiter = new LaneRateLimiter(cfg.maxRingsPerHourPerLane, cfg.rateLimitWindowMs);
     this.httpClient = new HytheHttpClient(cfg.hytheHttpUrl, cfg.httpTimeoutMs);
-    this.tmux = new TmuxController(cfg.tmuxSocket, cfg.enterDelayMs, hooks?.beforeTmuxEnterHook);
   }
 
   public start(): void {
@@ -77,6 +89,28 @@ export class DirectDoorbellService {
     const enabledLanes = this.cfg.lanes.filter((l) => l.enabled);
 
     for (const lane of enabledLanes) {
+      // Fail closed at startup if a restricted trial lane's bundle or binding token is invalid (F2).
+      if (lane.deliveryMode === 'claude-channel' || lane.enforcedReadAndReplyOnly) {
+        if (!lane.claudeChannel?.trialBundle || !lane.claudeChannel?.bindingTokenFile) {
+          throw new Error(
+            `Refusing to start restricted lane ${lane.agentId}: missing claudeChannel binding configuration`,
+          );
+        }
+        const bundleCheck = loadAndVerifyTrialLaneBundle(
+          lane.claudeChannel.trialBundle,
+          lane.agentId,
+        );
+        if (!bundleCheck.valid) {
+          throw new Error(
+            `Refusing to start restricted lane ${lane.agentId}: ${bundleCheck.errors.join('; ')}`,
+          );
+        }
+        readProtectedSecretFile(
+          lane.claudeChannel.bindingTokenFile,
+          `lane(${lane.agentId}).bindingTokenFile`,
+        );
+      }
+
       const agentKey = lane.agentKeyFile
         ? readProtectedSecretFile(lane.agentKeyFile, `lane(${lane.agentId}).agentKeyFile`)
         : undefined;
@@ -85,7 +119,7 @@ export class DirectDoorbellService {
         agentId: lane.agentId,
         agentKey,
       };
-      const adapter = createDeliveryAdapter(lane, this.tmux);
+      const adapter = createDeliveryAdapter(lane);
 
       const hub = new LaneHubClient({
         wsUrl: this.cfg.messageHubWsUrl,
@@ -118,6 +152,7 @@ export class DirectDoorbellService {
         pending: [],
         inFlightIds: new Set(),
         processing: false,
+        processingPromise: null,
         pollTimer: null,
       });
     }
@@ -145,22 +180,48 @@ export class DirectDoorbellService {
     }
   }
 
+  /**
+   * Orderly shutdown (F4): stops accepting new events/polls, closes WebSockets,
+   * and awaits any currently in-flight delivery or reply check so durable state
+   * persistence completes cleanly. (Process-crash recovery is tested separately via SIGKILL.)
+   */
   public async stop(): Promise<void> {
     this.stopped = true;
     if (this.replyWatcherTimer) {
       clearInterval(this.replyWatcherTimer);
       this.replyWatcherTimer = null;
     }
+    const inFlightPromises: Promise<void>[] = [];
     for (const rt of this.runtimes.values()) {
       if (rt.pollTimer) {
         clearTimeout(rt.pollTimer);
         rt.pollTimer = null;
       }
-      rt.pending.length = 0;
+      // Keep only the head item if currently being processed; clear queued unstarted items.
+      if (rt.processing && rt.pending.length > 1) {
+        rt.pending.splice(1);
+      } else if (!rt.processing) {
+        rt.pending.length = 0;
+        rt.inFlightIds.clear();
+      }
       rt.bufferedEvents.length = 0;
+      if (rt.processingPromise) {
+        inFlightPromises.push(rt.processingPromise.catch(() => {}));
+      }
+    }
+    if (this.replyCheckPromise) {
+      inFlightPromises.push(this.replyCheckPromise.catch(() => {}));
+    }
+
+    await Promise.all([
+      ...Array.from(this.runtimes.values()).map((rt) => rt.hub.stop()),
+      ...inFlightPromises,
+    ]);
+
+    for (const rt of this.runtimes.values()) {
+      rt.pending.length = 0;
       rt.inFlightIds.clear();
     }
-    await Promise.all(Array.from(this.runtimes.values()).map((rt) => rt.hub.stop()));
     this.logger.info('doorbell_stopped');
   }
 
@@ -211,7 +272,8 @@ export class DirectDoorbellService {
    * On EVERY connect (initial + reconnect):
    * 1. Keep `reconciling = true` so incoming WS events buffer cleanly.
    * 2. Verify tenant identity via `/agent/whoami` (when agent key configured).
-   * 3. Run ONE catch-up inbox read (`get_ai_messages` unread, `markAsRead: false`).
+   * 3. Run ONE bounded paginated catch-up reconciliation pass (`markAsRead: false`,
+   *    reporting `connect_reconcile_overflow` explicitly if `hasMore` hits `maxReconcilePages`).
    * 4. Drain buffered WS events through durable dedupe.
    */
   private async reconcileOnConnect(laneId: string, isReconnect: boolean): Promise<void> {
@@ -234,13 +296,29 @@ export class DirectDoorbellService {
         }
       }
 
-      const ids = await this.httpClient.listUnreadMessageIds(rt.auth, 20);
+      const reconcile = await this.httpClient.listUnreadMessageIds(rt.auth, {
+        maxPages: this.cfg.maxReconcilePages,
+        pageSize: 20,
+      });
       this.logger.info('connect_reconcile_inbox_read', {
         laneId,
-        count: ids.length,
+        count: reconcile.ids.length,
+        pagesFetched: reconcile.pagesFetched,
+        truncated: reconcile.truncated,
+        totalReported: reconcile.totalReported ?? undefined,
         detail: isReconnect ? 'reconnect' : 'initial',
       });
-      for (const messageId of ids.slice().reverse()) {
+      if (reconcile.truncated) {
+        this.logger.warn('connect_reconcile_overflow', {
+          laneId,
+          count: reconcile.ids.length,
+          pagesFetched: reconcile.pagesFetched,
+          truncated: true,
+          totalReported: reconcile.totalReported ?? undefined,
+          reason: 'reconcile_page_cap_reached',
+        });
+      }
+      for (const messageId of reconcile.ids.slice().reverse()) {
         if (this.stopped) break;
         await this.handleIncomingMessageId(laneId, messageId, rt.verifiedTenantId, 'catchup');
       }
@@ -352,7 +430,7 @@ export class DirectDoorbellService {
         pendingCount: rt.pending.length,
       });
 
-      void this.processLaneQueue(rt);
+      this.kickLaneQueue(rt);
     } catch (err) {
       rt.inFlightIds.delete(messageId);
       this.logger.warn('ring_metadata_fetch_failed', {
@@ -360,6 +438,27 @@ export class DirectDoorbellService {
         messageId,
         source,
         error: err instanceof Error ? err.message : 'fetch_error',
+      });
+    }
+  }
+
+  private kickLaneQueue(rt: LaneRuntime): void {
+    if (rt.processing || this.stopped) return;
+    const p = this.processLaneQueue(rt).finally(() => {
+      if (rt.processingPromise === p) {
+        rt.processingPromise = null;
+      }
+    });
+    rt.processingPromise = p;
+  }
+
+  private maybeLogDedupeCapacityOverflow(): void {
+    const protectedCount = this.dedupe.getLastCapacityOverflowProtected();
+    if (protectedCount > 0) {
+      this.logger.warn('dedupe_capacity_protected', {
+        protectedCount,
+        maxEntries: this.cfg.dedupeMaxEntries,
+        reason: 'non_evictable_tombstones_or_fresh_entries_exceed_soft_cap',
       });
     }
   }
@@ -422,15 +521,14 @@ export class DirectDoorbellService {
           continue;
         }
 
-        // Adapter preflight (pane inspection / thread config check) BEFORE mutating dedupe
+        // Adapter preflight (channel binding/readiness or codex config check) BEFORE mutating dedupe
         const preflight = await rt.adapter.preflight(rt.lane);
         if (preflight) {
           if (preflight.status === 'refuse') {
             rt.pending.shift();
             rt.inFlightIds.delete(ring.messageId);
-            this.logger.warn('ring_refused_pane_unsafe', {
+            this.logger.warn('ring_refused_recipient_unsafe', {
               laneId: rt.lane.agentId,
-              tmuxTarget: rt.lane.tmuxTarget,
               deliveryMode: rt.lane.deliveryMode,
               messageId: ring.messageId,
               verdict: preflight.reason,
@@ -440,12 +538,11 @@ export class DirectDoorbellService {
             });
             continue;
           }
-          // Hold (busy, half_typed_input, approval_prompt, copy_mode, transient error)
           if (ring.lastBlockedReason !== preflight.reason) {
             ring.lastBlockedReason = preflight.reason;
             this.logger.info('ring_held', {
               laneId: rt.lane.agentId,
-              tmuxTarget: rt.lane.tmuxTarget,
+              deliveryMode: rt.lane.deliveryMode,
               messageId: ring.messageId,
               verdict: preflight.reason,
               detail: preflight.detail,
@@ -513,9 +610,24 @@ export class DirectDoorbellService {
         // Persist `in_progress` durably BEFORE executing delivery so any crash/interruption
         // becomes `unclear` and is NEVER resent automatically.
         const dedupeKey = makeDedupeKey(ring.tenantId, rt.lane.agentId, ring.messageId);
-        this.dedupe.markInProgress(ring.tenantId, rt.lane.agentId, ring.messageId, ring.sender, this.nowFn());
+        this.dedupe.markInProgress(
+          ring.tenantId,
+          rt.lane.agentId,
+          ring.messageId,
+          ring.sender,
+          this.nowFn(),
+        );
+        this.maybeLogDedupeCapacityOverflow();
 
-        const outcome = await rt.adapter.deliver(rt.lane, ring.line);
+        if (this.hooks.afterMarkInProgressHook) {
+          await this.hooks.afterMarkInProgressHook(rt.lane.agentId, ring.messageId);
+        }
+
+        const outcome = await rt.adapter.deliver(rt.lane, ring.line, {
+          tenantId: ring.tenantId,
+          messageId: ring.messageId,
+          sender: ring.sender,
+        });
         rt.pending.shift();
         rt.inFlightIds.delete(ring.messageId);
 
@@ -528,24 +640,29 @@ export class DirectDoorbellService {
             ring.sender,
             deliveredAt,
           );
+          this.maybeLogDedupeCapacityOverflow();
           const ringsInWindow = this.rateLimiter.recordRing(rt.lane.agentId, deliveredAt);
 
           this.logger.info('ring_delivered_awaiting_reply', {
             tenantId: ring.tenantId,
             laneId: rt.lane.agentId,
-            tmuxTarget: rt.lane.tmuxTarget,
             deliveryMode: rt.lane.deliveryMode,
             messageId: ring.messageId,
             dedupeKey,
             sender: ring.sender,
             messageType: ring.messageType,
             source: ring.source,
-            ghostTextDetected: outcome.ghostTextDetected,
             ringsInWindow,
             pendingCount: rt.pending.length,
           });
 
-          this.ensureReplyWatcher();
+          if (this.hooks.afterMarkAwaitingReplyHook) {
+            await this.hooks.afterMarkAwaitingReplyHook(rt.lane.agentId, ring.messageId);
+          }
+
+          if (!this.stopped) {
+            this.ensureReplyWatcher();
+          }
 
           if (rt.pending.length > 0 && !this.stopped) {
             await new Promise<void>((resolve) => setTimeout(resolve, this.cfg.postDeliverDelayMs));
@@ -559,6 +676,7 @@ export class DirectDoorbellService {
             outcome.reason,
             this.nowFn(),
           );
+          this.maybeLogDedupeCapacityOverflow();
           this.logger.warn('ring_delivery_unclear', {
             tenantId: ring.tenantId,
             laneId: rt.lane.agentId,
@@ -569,8 +687,6 @@ export class DirectDoorbellService {
             detail: outcome.detail,
           });
         } else if (outcome.status === 'refuse') {
-          // Refused cleanly before delivery took effect (e.g. codex thread missing) — mark unclear
-          // so we do not loop-resend until an operator investigates.
           this.dedupe.markUnclear(
             ring.tenantId,
             rt.lane.agentId,
@@ -579,6 +695,7 @@ export class DirectDoorbellService {
             outcome.reason,
             this.nowFn(),
           );
+          this.maybeLogDedupeCapacityOverflow();
           this.logger.warn('ring_refused_at_delivery', {
             tenantId: ring.tenantId,
             laneId: rt.lane.agentId,
@@ -604,7 +721,7 @@ export class DirectDoorbellService {
     rt.pollTimer = setTimeout(() => {
       rt.pollTimer = null;
       if (!this.stopped && rt.pending.length > 0) {
-        void this.processLaneQueue(rt);
+        this.kickLaneQueue(rt);
       }
     }, this.cfg.pendingPollIntervalMs);
     rt.pollTimer.unref?.();
@@ -613,7 +730,14 @@ export class DirectDoorbellService {
   private ensureReplyWatcher(): void {
     if (this.stopped || this.replyWatcherTimer) return;
     this.replyWatcherTimer = setInterval(() => {
-      void this.pollAwaitingReplies();
+      if (!this.replyCheckInFlight && !this.stopped) {
+        const p = this.pollAwaitingReplies().finally(() => {
+          if (this.replyCheckPromise === p) {
+            this.replyCheckPromise = null;
+          }
+        });
+        this.replyCheckPromise = p;
+      }
     }, this.cfg.replyPollIntervalMs);
     this.replyWatcherTimer.unref?.();
   }
@@ -642,18 +766,35 @@ export class DirectDoorbellService {
             rec.laneId,
             rec.messageId,
             sinceIso,
+            { maxPages: this.cfg.maxReplySearchPages },
           );
           if (check.replied && check.replyMessageId) {
-            this.dedupe.markReplied(rec.tenantId, rec.laneId, rec.messageId, check.replyMessageId, this.nowFn());
+            this.dedupe.markReplied(
+              rec.tenantId,
+              rec.laneId,
+              rec.messageId,
+              check.replyMessageId,
+              this.nowFn(),
+            );
             this.logger.info('ring_reply_confirmed', {
               tenantId: rec.tenantId,
               laneId: rec.laneId,
               messageId: rec.messageId,
               replyMessageId: check.replyMessageId,
               sender: rec.sender,
+              pagesFetched: check.pagesFetched,
               status: 'replied',
             });
             continue;
+          }
+          if (check.truncated) {
+            this.logger.warn('ring_reply_lookup_overflow', {
+              laneId: rec.laneId,
+              messageId: rec.messageId,
+              pagesFetched: check.pagesFetched,
+              truncated: true,
+              reason: 'reply_search_page_cap_reached',
+            });
           }
         } catch (err) {
           this.logger.warn('ring_reply_check_failed', {

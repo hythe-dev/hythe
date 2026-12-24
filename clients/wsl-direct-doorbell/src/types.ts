@@ -1,6 +1,16 @@
 export type AttributionSource = 'credential' | 'asserted' | 'server-default' | 'unknown' | string;
 
-export type DeliveryMode = 'codex-queue' | 'tmux-fallback' | 'claude-channel-unavailable';
+/**
+ * Supported delivery mechanisms (Rev 3):
+ * - `codex-queue`: native `codex queue --thread <THREAD> --message <TEXT>` (NEVER `--resume`).
+ * - `claude-channel`: native Claude Code MCP channel server (`notifications/claude/channel`,
+ *   no permission relay, authenticated owner-only Unix socket binding to verified restricted trial bundle).
+ * - `unavailable`: fail-closed placeholder for lanes without a verified safe push mechanism.
+ *
+ * NOTE (F1): `tmux-fallback` / tmux typing delivery has been REMOVED entirely because
+ * the PTY check-to-Enter race cannot be closed and aborted input can remain in the buffer.
+ */
+export type DeliveryMode = 'codex-queue' | 'claude-channel' | 'unavailable';
 
 export interface CodexQueueConfig {
   /** Exact Codex thread UUID or exact session name. Never uses --resume. */
@@ -15,23 +25,47 @@ export interface CodexQueueConfig {
   timeoutMs?: number;
 }
 
+export interface TrialBundlePaths {
+  settingsFile: string;
+  mcpConfigFile: string;
+  launchScriptFile: string;
+}
+
+export interface ClaudeChannelConfig {
+  /**
+   * Owner-only (`0600` in `0700` dir) Unix domain socket path exposed by the
+   * `hythe-doorbell-channel` MCP server running inside the restricted Claude session.
+   * Placed under `~/.local/state/hythe-wsl-direct-doorbell/channels/` (NOT `/tmp`) so
+   * `PrivateTmp=true` in the systemd unit does not hide it.
+   */
+  socketPath: string;
+  /** Mode 0400/0600 non-symlink shared binding token file authenticating the channel peer. */
+  bindingTokenFile: string;
+  /** Paths to the restricted trial lane bundle validated before startup and on every delivery. */
+  trialBundle: TrialBundlePaths;
+  /** Request timeout in ms for local Unix socket calls (default: 5000). */
+  timeoutMs?: number;
+}
+
 export interface LaneConfig {
   /** Hythe agent ID for this lane (e.g. "doorbell-trial-claude"). */
   agentId: string;
-  /** Delivery mechanism for this lane. */
+  /** Delivery mechanism for this lane (tmux typing is NOT supported). */
   deliveryMode: DeliveryMode;
-  /** Target tmux pane (required for tmux-fallback; optional metadata otherwise). */
+  /** Informational tmux target metadata (NEVER typed into; read-only diagnostics only). */
   tmuxTarget: string;
   /** Whether this lane is enabled for WS subscription and ringing. */
   enabled: boolean;
-  /** Expected tmux pane_current_command values (never bare shells). */
+  /** Expected foreground process command names (informational / read-only pane inspector). */
   expectedCommands: string[];
   /** True for permission-bypassing lanes (--dangerously-skip-permissions / --dangerously-bypass-approvals-and-sandbox). */
   permissionBypassing: boolean;
-  /** True ONLY when the lane has an enforced read-and-reply-only sandbox/tool lock. */
+  /** True ONLY when the lane requires a validated restricted trial bundle binding before delivery. */
   enforcedReadAndReplyOnly?: boolean;
   /** Configuration for deliveryMode === "codex-queue". */
   codexQueue?: CodexQueueConfig;
+  /** Configuration for deliveryMode === "claude-channel". */
+  claudeChannel?: ClaudeChannelConfig;
   /** Optional per-lane 0400/0600 agent credential key file (sent as x-hythe-agent-key). */
   agentKeyFile?: string;
   /** Optional custom limits suffix override (single-line, no secrets). */
@@ -47,7 +81,7 @@ export interface DoorbellConfig {
   hytheHttpUrl: string;
   /** Path to mode 0400/0600 base API key file (e.g. "~/.neural_api_key"). */
   apiKeyFile: string;
-  /** tmux server socket name passed to `tmux -L <socket>` (production: "devfleet"). */
+  /** Informational tmux socket name for read-only diagnostics (never typed into). */
   tmuxSocket: string;
   /** Path to durable dedupe & reply-state JSON file (survives restarts). */
   dedupeFile: string;
@@ -59,15 +93,15 @@ export interface DoorbellConfig {
   allowedSenders: string[];
   /** Allowlisted message types (default: ["task", "query"]). */
   allowedMessageTypes: string[];
-  /** Configured lanes (ALL current lanes disabled by default). */
+  /** Configured lanes (ALL lanes disabled by default). */
   lanes: LaneConfig[];
   /** Max rings per hour per lane (default: 6). */
   maxRingsPerHourPerLane: number;
   /** Rate limit window in ms (default: 3600000). */
   rateLimitWindowMs: number;
-  /** Maximum message age in ms to accept as fresh (default: 900000 = 15 min). */
+  /** Maximum message age in ms to accept as fresh (default: 900000 = 15 min; capped at 7 days). */
   maxMessageAgeMs: number;
-  /** Max allowed future clock skew in ms for message timestamps (default: 60000). */
+  /** Max allowed future clock skew in ms for message timestamps (default: 60000; capped at 5 min). */
   maxFutureSkewMs: number;
   /** Application heartbeat interval in ms (20000-25000; default: 22000). */
   heartbeatIntervalMs: number;
@@ -81,10 +115,8 @@ export interface DoorbellConfig {
   reconnectMaxMs: number;
   /** Poll interval in ms while a ring is pending for a lane (default: 1500). */
   pendingPollIntervalMs: number;
-  /** Maximum time in ms to hold a pending ring while busy/half-typed/approval-prompt/off-switch (default: 300000). */
+  /** Maximum time in ms to hold a pending ring while held/off-switch (default: 300000). */
   maxHoldMs: number;
-  /** Pause in ms between `send-keys -l` and pre-Enter recheck + `Enter` (default: 120). */
-  enterDelayMs: number;
   /** Post-delivery settle delay in ms before evaluating next queued ring (default: 250). */
   postDeliverDelayMs: number;
   /** HTTP request timeout in ms for Hythe MCP calls (default: 10000). */
@@ -93,6 +125,12 @@ export interface DoorbellConfig {
   replyTimeoutMs: number;
   /** Poll interval in ms for checking whether an awaiting_reply ring received a reply on Hythe (default: 5000). */
   replyPollIntervalMs: number;
+  /** Max 20-message pages to read in a single connect-time reconciliation pass (default: 10 = 200 msgs). */
+  maxReconcilePages: number;
+  /** Max 20-message pages to search per reply-lookup pass while awaiting_reply (default: 10 = 200 msgs). */
+  maxReplySearchPages: number;
+  /** Soft capacity threshold for pruning already-stale replied/no_reply dedupe entries (default: 10000). */
+  dedupeMaxEntries: number;
 }
 
 /** Strict metadata-only view of a Hythe message. Content/previews are NEVER stored here. */
@@ -176,8 +214,14 @@ export interface PendingRing {
   lastBlockedReason?: string;
 }
 
+export interface DeliveryContext {
+  tenantId: string;
+  messageId: string;
+  sender: string;
+}
+
 export type DeliveryOutcome =
-  | { status: 'delivered'; detail: string; ghostTextDetected?: boolean }
-  | { status: 'hold'; reason: PaneVerdict; detail: string }
+  | { status: 'delivered'; detail: string }
+  | { status: 'hold'; reason: string; detail: string }
   | { status: 'refuse'; reason: string; detail: string; command?: string; paneDead?: boolean }
   | { status: 'unclear'; reason: string; detail: string };

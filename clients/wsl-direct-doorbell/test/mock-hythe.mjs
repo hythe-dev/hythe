@@ -2,10 +2,11 @@ import http from 'node:http';
 import { WebSocketServer } from 'ws';
 
 /**
- * Local isolated mock Message Hub WebSocket + Hythe MCP HTTP server for Exchange 2 tests.
+ * Local isolated mock Message Hub WebSocket + Hythe MCP HTTP server for Rev 3 tests.
  * - Enforces header-only auth (rejects query-string secrets).
- * - Supports `GET /agent/whoami`, `get_message_detail`, `get_ai_messages` with
- *   `markAsRead: false`, `includeArchived`, `includeSuperseded`, `from`, and `since`.
+ * - Supports `GET /agent/whoami`, `get_message_detail`, and `get_ai_messages` with REAL
+ *   Hythe pagination (`limit` capped at 20, `offset`, `hasMore`, `nextOffset`, `totalMessages`).
+ * - Supports `markAsRead: false`, `includeArchived`, `includeSuperseded`, `from`, `since`.
  * - Supports dropping `heartbeat.ack` (Hub forgets client without closing socket).
  * - Supports delaying `get_ai_messages` during reconcile to prove WS event buffering.
  */
@@ -171,7 +172,7 @@ export class MockHytheServers {
             id: msg.id,
             tenantId: msg.tenantId,
             from: msg.from,
-            to: msg.to,
+            to: msg.detailTo !== undefined ? msg.detailTo : msg.to,
             content: msg.content,
             messageType: msg.messageType,
             priority: msg.priority || 'normal',
@@ -181,11 +182,14 @@ export class MockHytheServers {
             supersededBy: msg.supersededBy ?? null,
             archivedAt: msg.archivedAt ?? null,
             summary: msg.content.slice(0, 80),
-            authoredBy: msg.authoredBy ?? msg.from,
+            authoredBy: msg.authoredBy !== undefined ? msg.authoredBy : msg.from,
             attributionSource: msg.attributionSource,
             metadata: {
               original: {
-                requestedFrom: msg.requestedFrom !== undefined ? msg.requestedFrom : (msg.authoredBy ?? msg.from),
+                requestedFrom:
+                  msg.requestedFrom !== undefined
+                    ? msg.requestedFrom
+                    : (msg.authoredBy !== undefined ? msg.authoredBy : msg.from),
                 requestedTo: msg.requestedTo !== undefined ? msg.requestedTo : msg.to,
               },
             },
@@ -204,36 +208,53 @@ export class MockHytheServers {
             .filter((m) => !args.unreadOnly || !m.readAt)
             .filter((m) => args.includeArchived === true || !m.archivedAt)
             .filter((m) => args.includeSuperseded === true || !m.supersededBy)
-            .filter((m) => (sinceMs && Number.isFinite(sinceMs) ? Date.parse(m.timestamp) >= sinceMs : true))
-            .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))
-            .map((m) => ({
-              id: m.id,
-              type: 'shared',
-              content: {
-                from: m.from,
-                to: m.to,
-                messageType: m.messageType,
-                priority: m.priority || 'normal',
-                timestamp: m.timestamp,
-                summary: m.content.slice(0, 120),
-                ...(m.supersededBy ? { supersededBy: m.supersededBy } : {}),
-              },
-              authoredBy: m.authoredBy ?? m.from,
-              attributionSource: m.attributionSource,
-            }));
+            .filter((m) =>
+              sinceMs && Number.isFinite(sinceMs) ? Date.parse(m.timestamp) >= sinceMs : true,
+            )
+            .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
+
+          // Honor real Hythe 20-message page cap, offset, hasMore, and nextOffset (F5).
+          const rawLimit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? args.limit : 20;
+          const limit = Math.min(20, Math.max(1, Math.floor(rawLimit)));
+          const rawOffset = typeof args.offset === 'number' && Number.isFinite(args.offset) ? args.offset : 0;
+          const offset = Math.max(0, Math.floor(rawOffset));
+          const pageSlice = matching.slice(offset, offset + limit);
+          const hasMore = offset + pageSlice.length < matching.length;
+          const nextOffset = hasMore ? offset + pageSlice.length : null;
+
+          const mapped = pageSlice.map((m) => ({
+            id: m.id,
+            type: 'shared',
+            content: {
+              from: m.from,
+              to: m.to,
+              messageType: m.messageType,
+              priority: m.priority || 'normal',
+              timestamp: m.timestamp,
+              summary: m.content.slice(0, 120),
+              ...(m.supersededBy ? { supersededBy: m.supersededBy } : {}),
+            },
+            authoredBy: m.listAuthoredBy !== undefined ? m.listAuthoredBy : (m.authoredBy ?? m.from),
+            attributionSource:
+              m.listAttributionSource !== undefined ? m.listAttributionSource : m.attributionSource,
+          }));
           payload = {
             agentId: args.agentId,
             totalMessages: matching.length,
-            returnedMessages: matching.length,
-            hasMore: false,
-            nextOffset: null,
+            returnedMessages: mapped.length,
+            hasMore,
+            nextOffset,
             compact: args.compact !== false,
-            messages: matching,
+            messages: mapped,
           };
         } else {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(
-            JSON.stringify({ jsonrpc: '2.0', id: rpc.id, error: { code: -32601, message: 'unknown tool' } }),
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: rpc.id,
+              error: { code: -32601, message: 'unknown tool' },
+            }),
           );
           return;
         }
@@ -261,7 +282,7 @@ export class MockHytheServers {
       readAt: null,
       supersededBy: null,
       archivedAt: null,
-      content: 'SECRET_BODY_MUST_NEVER_LEAK_INTO_PANE_OR_LOGS',
+      content: 'SECRET_BODY_MUST_NEVER_LEAK_INTO_CHANNEL_OR_LOGS',
       ...msg,
     };
     this.messages.set(full.id, full);
@@ -278,7 +299,7 @@ export class MockHytheServers {
       agentId: msg.from,
       targetAgentId: msg.to,
       tenantId: msg.tenantId ?? this.tenantId,
-      content: { preview: 'SECRET_PREVIEW_MUST_NEVER_LEAK_INTO_PANE_OR_LOGS' },
+      content: { preview: 'SECRET_PREVIEW_MUST_NEVER_LEAK_INTO_CHANNEL_OR_LOGS' },
       timestamp: new Date().toISOString(),
     });
     for (const client of this.wsClients.values()) {

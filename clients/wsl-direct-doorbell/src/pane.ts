@@ -12,8 +12,7 @@ const SGR_TOKEN_RE = /\x1b\[([0-9;]*)m/g;
 // optionally inside a framed input box (`│ ❯ ...`).
 const PROMPT_LINE_STRIPPED_RE = /^\s*(?:[│┃]\s*)?([❯›>])(?:\s|$)/;
 
-// Interactive approval, permission, trust, or confirmation prompts where sending Enter
-// could approve an unintended command or action.
+// Interactive approval, permission, trust, or confirmation prompts.
 const APPROVAL_PROMPT_PATTERNS: RegExp[] = [
   /\bdo\s+you\s+want\s+to\s+proceed\b/i,
   /\ballow\s+once\b/i,
@@ -164,9 +163,9 @@ export function hasApprovalPrompt(rawAnsiCapture: string): boolean {
 }
 
 /**
- * Pure ANSI pane analyzer: determines whether an interactive CLI agent pane is
- * `idle`, `approval_prompt`, `busy`, or `half_typed_input`, distinguishing ANSI
- * dim/gray ghost text from real user-typed text.
+ * Pure read-only ANSI pane classifier: classifies a captured tmux pane as
+ * `idle`, `approval_prompt`, `busy`, or `half_typed_input`, distinguishing
+ * ANSI dim/gray ghost text from real user-typed text.
  */
 export function analyzeCapturedPane(rawAnsiCapture: string): PaneInspection {
   const rawLines = rawAnsiCapture.replace(/\r/g, '').split('\n');
@@ -182,7 +181,6 @@ export function analyzeCapturedPane(rawAnsiCapture: string): PaneInspection {
     return { verdict: 'busy', detail: 'empty_pane_no_prompt' };
   }
 
-  // Check approval / permission / trust prompts FIRST (never send Enter into an approval prompt).
   if (hasApprovalPrompt(rawAnsiCapture)) {
     return { verdict: 'approval_prompt', detail: 'approval_or_confirmation_prompt_detected' };
   }
@@ -239,27 +237,25 @@ export function analyzeCapturedPane(rawAnsiCapture: string): PaneInspection {
   };
 }
 
-export interface PreEnterCheckResult {
-  safe: boolean;
-  reason: string;
-}
-
-export class TmuxController {
+/**
+ * Strictly READ-ONLY tmux pane inspector (`display-message` and `capture-pane` ONLY).
+ *
+ * NOTE (Rev 3 / F1): All tmux typing (`send-keys`, `Enter`, and any cancellation keystrokes)
+ * has been REMOVED from this codebase because the PTY check-to-Enter race cannot be closed
+ * and aborted lines remain in the terminal buffer.
+ */
+export class TmuxPaneInspector {
   private readonly socket: string;
-  private readonly enterDelayMs: number;
-  private readonly beforeEnterHook?: (lane: LaneConfig) => Promise<void> | void;
 
-  constructor(
-    socket: string,
-    enterDelayMs: number = 120,
-    beforeEnterHook?: (lane: LaneConfig) => Promise<void> | void,
-  ) {
+  constructor(socket: string) {
     this.socket = socket;
-    this.enterDelayMs = enterDelayMs;
-    this.beforeEnterHook = beforeEnterHook;
   }
 
-  private async runTmux(args: string[]): Promise<string> {
+  private async runReadOnlyTmux(args: readonly string[]): Promise<string> {
+    const subcommand = args[0];
+    if (subcommand !== 'display-message' && subcommand !== 'capture-pane') {
+      throw new Error(`Refusing non-read-only tmux subcommand: ${String(subcommand)}`);
+    }
     const { stdout } = await execFileAsync('tmux', ['-L', this.socket, ...args], {
       encoding: 'utf8',
       timeout: 5_000,
@@ -268,16 +264,10 @@ export class TmuxController {
     return stdout;
   }
 
-  private async inspectMetaOnly(lane: LaneConfig): Promise<{
-    ok: boolean;
-    verdict?: PaneInspection['verdict'];
-    detail?: string;
-    command?: string;
-    paneDead?: boolean;
-  }> {
+  public async inspectPane(lane: Pick<LaneConfig, 'tmuxTarget' | 'expectedCommands'>): Promise<PaneInspection> {
     let metaOut: string;
     try {
-      metaOut = await this.runTmux([
+      metaOut = await this.runReadOnlyTmux([
         'display-message',
         '-p',
         '-t',
@@ -287,9 +277,9 @@ export class TmuxController {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (/can't find|no server running|not found/i.test(msg)) {
-        return { ok: false, verdict: 'pane_missing', detail: 'tmux_target_not_found' };
+        return { verdict: 'pane_missing', detail: 'tmux_target_not_found' };
       }
-      return { ok: false, verdict: 'tmux_error', detail: 'tmux_inspect_failed' };
+      return { verdict: 'tmux_error', detail: 'tmux_inspect_failed' };
     }
 
     const line = metaOut.replace(/\r?\n$/, '');
@@ -299,15 +289,14 @@ export class TmuxController {
     const inMode = inModeRaw.trim() !== '0';
 
     if (paneDead) {
-      return { ok: false, verdict: 'dead_pane', detail: 'pane_dead_nonzero', command, paneDead: true };
+      return { verdict: 'dead_pane', detail: 'pane_dead_nonzero', command, paneDead: true };
     }
     if (BARE_SHELL_COMMANDS.has(command.toLowerCase())) {
-      return { ok: false, verdict: 'bare_shell', detail: 'pane_running_bare_shell', command, paneDead: false };
+      return { verdict: 'bare_shell', detail: 'pane_running_bare_shell', command, paneDead: false };
     }
     const expectedSet = new Set(lane.expectedCommands.map((c) => c.toLowerCase()));
     if (!expectedSet.has(command.toLowerCase())) {
       return {
-        ok: false,
         verdict: 'unexpected_command',
         detail: 'pane_command_not_expected',
         command,
@@ -315,90 +304,21 @@ export class TmuxController {
       };
     }
     if (inMode) {
-      return { ok: false, verdict: 'copy_mode', detail: 'pane_in_copy_mode', command, paneDead: false };
-    }
-    return { ok: true, command, paneDead: false };
-  }
-
-  public async inspectPane(lane: LaneConfig): Promise<PaneInspection> {
-    const meta = await this.inspectMetaOnly(lane);
-    if (!meta.ok) {
-      return {
-        verdict: meta.verdict ?? 'tmux_error',
-        detail: meta.detail ?? 'tmux_inspect_failed',
-        command: meta.command,
-        paneDead: meta.paneDead,
-      };
+      return { verdict: 'copy_mode', detail: 'pane_in_copy_mode', command, paneDead: false };
     }
 
     let captured: string;
     try {
-      captured = await this.runTmux(['capture-pane', '-e', '-p', '-t', lane.tmuxTarget]);
+      captured = await this.runReadOnlyTmux(['capture-pane', '-e', '-p', '-t', lane.tmuxTarget]);
     } catch {
-      return { verdict: 'tmux_error', detail: 'tmux_capture_failed', command: meta.command, paneDead: false };
+      return { verdict: 'tmux_error', detail: 'tmux_capture_failed', command, paneDead: false };
     }
 
     const analysis = analyzeCapturedPane(captured);
     return {
       ...analysis,
-      command: meta.command,
+      command,
       paneDead: false,
     };
   }
-
-  /**
-   * Checks pane safety immediately before pressing Enter (after literal text has been typed).
-   * Note: while this shrinks the check-to-Enter window, an irreducible OS-scheduling race
-   * remains in tmux typing; therefore tmux fallback is prohibited on permission-bypassing lanes.
-   */
-  public async verifyBeforeEnter(lane: LaneConfig): Promise<PreEnterCheckResult> {
-    const meta = await this.inspectMetaOnly(lane);
-    if (!meta.ok) {
-      return { safe: false, reason: `pre_enter_${meta.verdict ?? 'unsafe'}` };
-    }
-    let captured: string;
-    try {
-      captured = await this.runTmux(['capture-pane', '-e', '-p', '-t', lane.tmuxTarget]);
-    } catch {
-      return { safe: false, reason: 'pre_enter_capture_failed' };
-    }
-    if (hasApprovalPrompt(captured)) {
-      return { safe: false, reason: 'pre_enter_approval_prompt' };
-    }
-    return { safe: true, reason: 'ok' };
-  }
-
-  /**
-   * Types a single control-free line via `send-keys -l`, waits `enterDelayMs`, re-verifies
-   * pane command/dead/copy-mode/approval-prompt state immediately before `Enter`, and ONLY
-   * sends `Enter` if the re-verification passes.
-   */
-  public async sendSingleLineWithReverify(
-    lane: LaneConfig,
-    line: string,
-  ): Promise<{ delivered: boolean; interruptedReason?: string }> {
-    if (!line || /[\r\n\x00-\x1f\x7f]/.test(line)) {
-      throw new Error('Refusing to send multi-line or control-character text to tmux');
-    }
-
-    await this.runTmux(['send-keys', '-t', lane.tmuxTarget, '-l', '--', line]);
-    await sleep(this.enterDelayMs);
-
-    if (this.beforeEnterHook) {
-      await this.beforeEnterHook(lane);
-    }
-
-    const preEnter = await this.verifyBeforeEnter(lane);
-    if (!preEnter.safe) {
-      // Do NOT send Enter — delivery state is now unclear because partial/full text was typed.
-      return { delivered: false, interruptedReason: preEnter.reason };
-    }
-
-    await this.runTmux(['send-keys', '-t', lane.tmuxTarget, 'Enter']);
-    return { delivered: true };
-  }
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }

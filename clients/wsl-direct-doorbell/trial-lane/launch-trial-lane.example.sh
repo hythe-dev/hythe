@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
 # TEMPLATE ONLY — DO NOT RUN WITHOUT TOMAS'S EXPLICIT APPROVAL.
-# Launches the dedicated enforced read-and-reply-only trial lane (`doorbell-trial-claude`)
-# using Claude Code 2.1.357 hard restrictions:
+# Launches the dedicated restricted trial lane (`doorbell-trial-claude`) using
+# Claude Code 2.1.357 native MCP Channel push (NO tmux typing, NO permission relay):
 #   - NO shell, NO file reads/writes, NO web fetch, NO subagents (`--restricted --tools ""`)
 #   - NO interactive approval prompts (`--permission-mode dontAsk`; refuses bypassPermissions)
-#   - ONLY the single Hythe MCP server (`--strict-mcp-config --mcp-config ...`)
-#   - ONLY Hythe read tools + `send_ai_message` allowed (`--settings`, `--allowedTools`, `--disallowedTools`)
+#   - ONLY the two explicitly declared MCP servers (`hythe` + `hythe-doorbell-channel`)
+#     via `--strict-mcp-config --mcp-config ...`
+#   - Enables custom local channel push via `--dangerously-load-development-channels server:hythe-doorbell-channel`
+#     (during Anthropic preview this flag bypasses only the custom-channel allowlist; it does NOT
+#     bypass Claude tool permissions, `--restricted`, `--permission-mode dontAsk`, or org policy).
 #   - Pair with a Hythe agent credential scoped ONLY to:
 #       agent:self, message:read, message:send, memory:read
 #     (NO memory:write, NO state:write, NO admin, NO wildcard).
+#   - HONEST SCOPE NOTE: `send_ai_message` + `message:send` still allows sending new messages as
+#     well as replies; argument-level reply-only enforcement requires a separate constrained bridge.
 set -euo pipefail
 
 TRIAL_DIR="${HYTHE_TRIAL_CONFIG_DIR:-$HOME/.config/hythe/doorbell-trial}"
@@ -24,8 +29,9 @@ exec claude \
   --permission-mode dontAsk \
   --disable-slash-commands \
   --strict-mcp-config \
+  --dangerously-load-development-channels server:hythe-doorbell-channel \
   --mcp-config "$MCP_CONFIG_FILE" \
   --settings "$SETTINGS_FILE" \
   --allowedTools "$ALLOWED_TOOLS" \
   --disallowedTools "$DISALLOWED_TOOLS" \
-  --append-system-prompt "You are doorbell-trial-claude (enforced read-and-reply-only trial lane). On a [HYTHE RING] message, call get_message_detail for the exact messageId, read it, and reply once via send_ai_message citing the exact messageId. Never attempt shell, file, or write operations."
+  --append-system-prompt "You are doorbell-trial-claude (restricted read-and-reply trial lane). On a [HYTHE RING] channel notification, call get_message_detail for the exact messageId, read it, and reply once to the original sender via send_ai_message citing the exact messageId. Never attempt shell, file, or write operations."

@@ -1,3 +1,4 @@
+import { parseHytheTimestampMs } from './gate.js';
 import type { HytheMessageMetadata } from './types.js';
 
 interface McpToolCallResponse {
@@ -19,17 +20,28 @@ export interface WhoAmIResult {
   agentId: string;
 }
 
+export interface UnreadReconcileResult {
+  ids: string[];
+  pagesFetched: number;
+  truncated: boolean;
+  totalReported: number | null;
+}
+
 export interface ReplyCheckResult {
   replied: boolean;
   replyMessageId?: string;
+  pagesFetched: number;
+  truncated: boolean;
 }
 
 /**
  * Minimal Hythe MCP HTTP client (`POST /mcp` + `GET /agent/whoami`).
  * - Always uses `markAsRead: false` so the doorbell never marks messages read.
  * - Immediately discards message bodies, summaries, and previews; returns safe metadata ONLY.
- * - Cross-checks active (non-archived, non-superseded) status via `get_ai_messages` when
- *   `get_message_detail` omits `archivedAt` / `supersededBy` (as on Hythe origin/main).
+ * - Paginates catch-up reconciliation and reply lookup across Hythe's 20-message page cap
+ *   with explicit bounded page limits and overflow reporting (F5).
+ * - Requires credential-proven attribution (`attributionSource === "credential"`,
+ *   `authoredBy === laneId`, `to === originalSender`) before confirming a reply (F3).
  */
 export class HytheHttpClient {
   private readonly baseUrl: string;
@@ -92,7 +104,6 @@ export class HytheHttpClient {
     const readAt = typeof rec.readAt === 'string' ? rec.readAt : null;
 
     const detailTenant = typeof rec.tenantId === 'string' && rec.tenantId ? rec.tenantId : null;
-    // If both detail and verifiedTenantId exist and disagree, return mismatch cleanly.
     const tenantId =
       detailTenant && verifiedTenantId && detailTenant !== verifiedTenantId
         ? detailTenant
@@ -111,13 +122,11 @@ export class HytheHttpClient {
     const requestedFrom =
       typeof origObj?.requestedFrom === 'string' ? origObj.requestedFrom : null;
 
-    let supersededBy: string | null =
+    const supersededBy: string | null =
       typeof rec.supersededBy === 'string' && rec.supersededBy ? rec.supersededBy : null;
-    let archivedAt: string | null =
+    const archivedAt: string | null =
       typeof rec.archivedAt === 'string' && rec.archivedAt ? rec.archivedAt : null;
 
-    // Cross-check active (non-archived, non-superseded) state via get_ai_messages whenever
-    // the detail response does not already prove the message inactive.
     let isActive: boolean | null = null;
     if (supersededBy !== null || archivedAt !== null) {
       isActive = false;
@@ -197,36 +206,85 @@ export class HytheHttpClient {
   }
 
   /**
-   * Fetches unread active message IDs ONLY (`markAsRead: false`, `includeArchived: false`,
-   * `includeSuperseded: false`) for the single post-connect reconciliation pass.
+   * ONE bounded paginated reconciliation pass on connect (`markAsRead: false`,
+   * `includeArchived: false`, `includeSuperseded: false`).
+   * Walks Hythe's 20-message pages up to `maxPages` and reports `truncated: true`
+   * if `hasMore` remains true at the cap (never silently truncates — F5).
    */
-  public async listUnreadMessageIds(auth: HytheHttpAuth, limit: number = 20): Promise<string[]> {
-    const payload = await this.callTool(auth, 'get_ai_messages', {
-      agentId: auth.agentId,
-      unreadOnly: true,
-      includeArchived: false,
-      includeSuperseded: false,
-      markAsRead: false,
-      compact: true,
-      limit,
-    });
-    if (!payload || typeof payload !== 'object') return [];
-    const rec = payload as Record<string, unknown>;
-    if (!Array.isArray(rec.messages)) return [];
-
+  public async listUnreadMessageIds(
+    auth: HytheHttpAuth,
+    opts: { maxPages?: number; pageSize?: number } = {},
+  ): Promise<UnreadReconcileResult> {
+    const maxPages = Math.max(1, opts.maxPages ?? 10);
+    const pageSize = Math.min(20, Math.max(1, opts.pageSize ?? 20));
+    const seen = new Set<string>();
     const ids: string[] = [];
-    for (const entry of rec.messages) {
-      if (entry && typeof entry === 'object' && typeof (entry as { id?: unknown }).id === 'string') {
-        ids.push((entry as { id: string }).id);
+    let offset = 0;
+    let pagesFetched = 0;
+    let truncated = false;
+    let totalReported: number | null = null;
+
+    for (let page = 0; page < maxPages; page++) {
+      const payload = await this.callTool(auth, 'get_ai_messages', {
+        agentId: auth.agentId,
+        unreadOnly: true,
+        includeArchived: false,
+        includeSuperseded: false,
+        markAsRead: false,
+        compact: true,
+        limit: pageSize,
+        offset,
+      });
+      pagesFetched++;
+      if (!payload || typeof payload !== 'object') {
+        break;
       }
+      const rec = payload as Record<string, unknown>;
+      if (typeof rec.totalMessages === 'number') {
+        totalReported = rec.totalMessages;
+      }
+      if (!Array.isArray(rec.messages)) {
+        break;
+      }
+
+      for (const entry of rec.messages) {
+        if (entry && typeof entry === 'object' && typeof (entry as { id?: unknown }).id === 'string') {
+          const id = (entry as { id: string }).id;
+          if (!seen.has(id)) {
+            seen.add(id);
+            ids.push(id);
+          }
+        }
+      }
+
+      const hasMore = rec.hasMore === true;
+      const nextOffset = typeof rec.nextOffset === 'number' ? rec.nextOffset : null;
+      if (!hasMore) {
+        break;
+      }
+      if (page + 1 >= maxPages || nextOffset === null || nextOffset <= offset) {
+        truncated = true;
+        break;
+      }
+      offset = nextOffset;
     }
-    return ids;
+
+    return { ids, pagesFetched, truncated, totalReported };
   }
 
   /**
-   * Checks whether `laneId` has sent a reply on Hythe to `originalSender` citing `ringMessageId`
-   * after `sinceIso`. Never logs, stores, or returns reply content/summaries — returns only
-   * `{ replied, replyMessageId }`.
+   * Paginated, credential-attributed reply lookup (F3 + F5).
+   * Counts a reply as success ONLY when ALL of the following are proven:
+   * 1. `attributionSource === "credential"` (rejects `asserted`, `server-default`, `unknown`).
+   * 2. `authoredBy === laneId` AND `from === laneId` (exact lane identity).
+   * 3. Addressed to intended recipient (`to === originalSender`, and if `metadata.original.requestedTo`
+   *    is present, it equals `originalSender` and is not `"*"`).
+   * 4. Not superseded/archived and timestamp >= `sinceMs` (when parseable).
+   * 5. Body (or summary) cites `ringMessageId` (without storing or logging body/summary).
+   *
+   * NOTE (auth limitation): Queries `originalSender`'s inbox via deployment `x-api-key`
+   * (compatible with `observe` mode; future `agentAuthMode=required` will need a read-only
+   * observer credential or server-side reply-receipt API).
    */
   public async checkLaneReplyCitingMessage(
     apiKey: string,
@@ -234,55 +292,111 @@ export class HytheHttpClient {
     laneId: string,
     ringMessageId: string,
     sinceIso: string,
+    opts: { maxPages?: number } = {},
   ): Promise<ReplyCheckResult> {
-    // Query originalSender's inbox filtered by from=laneId with markAsRead=false (deployment key).
     const observerAuth: HytheHttpAuth = { apiKey, agentId: originalSender };
-    const payload = await this.callTool(observerAuth, 'get_ai_messages', {
-      agentId: originalSender,
-      from: laneId,
-      unreadOnly: false,
-      includeArchived: true,
-      includeSuperseded: false,
-      markAsRead: false,
-      compact: true,
-      since: sinceIso,
-      limit: 20,
-    });
-    if (!payload || typeof payload !== 'object') return { replied: false };
-    const rec = payload as Record<string, unknown>;
-    if (!Array.isArray(rec.messages)) return { replied: false };
+    const maxPages = Math.max(1, opts.maxPages ?? 10);
+    const sinceMs = parseHytheTimestampMs(sinceIso);
+    let offset = 0;
+    let pagesFetched = 0;
+    let truncated = false;
 
-    for (const entry of rec.messages) {
-      if (!entry || typeof entry !== 'object') continue;
-      const e = entry as Record<string, unknown>;
-      const replyId = typeof e.id === 'string' ? e.id : '';
-      if (!replyId) continue;
-
-      const contentObj =
-        e.content && typeof e.content === 'object'
-          ? (e.content as Record<string, unknown>)
-          : null;
-      const summary = typeof contentObj?.summary === 'string' ? contentObj.summary : '';
-      if (summary.includes(ringMessageId)) {
-        return { replied: true, replyMessageId: replyId };
+    for (let page = 0; page < maxPages; page++) {
+      const payload = await this.callTool(observerAuth, 'get_ai_messages', {
+        agentId: originalSender,
+        from: laneId,
+        unreadOnly: false,
+        includeArchived: true,
+        includeSuperseded: false,
+        markAsRead: false,
+        compact: true,
+        since: sinceIso,
+        limit: 20,
+        offset,
+      });
+      pagesFetched++;
+      if (!payload || typeof payload !== 'object') {
+        return { replied: false, pagesFetched, truncated };
+      }
+      const rec = payload as Record<string, unknown>;
+      if (!Array.isArray(rec.messages)) {
+        return { replied: false, pagesFetched, truncated };
       }
 
-      // If compact summary truncated before citation, inspect full detail with markAsRead: false
-      // solely to evaluate `.includes(ringMessageId)` without retaining or logging any text.
-      const detail = await this.callTool(observerAuth, 'get_message_detail', {
-        messageId: replyId,
-        agentId: originalSender,
-        markAsRead: false,
-      });
-      if (detail && typeof detail === 'object') {
+      for (const entry of rec.messages) {
+        if (!entry || typeof entry !== 'object') continue;
+        const e = entry as Record<string, unknown>;
+        const replyId = typeof e.id === 'string' ? e.id : '';
+        if (!replyId) continue;
+
+        // Fast reject if compact entry already proves non-credential or wrong author.
+        if (typeof e.attributionSource === 'string' && e.attributionSource !== 'credential') {
+          continue;
+        }
+        if (typeof e.authoredBy === 'string' && e.authoredBy !== laneId) {
+          continue;
+        }
+
+        // Always inspect full detail with markAsRead: false to verify exact credential
+        // attribution, authoredBy, recipient (`to` / `requestedTo`), and citation without
+        // retaining or logging any message text.
+        const detail = await this.callTool(observerAuth, 'get_message_detail', {
+          messageId: replyId,
+          agentId: originalSender,
+          markAsRead: false,
+        });
+        if (!detail || typeof detail !== 'object') continue;
         const d = detail as Record<string, unknown>;
+        if (typeof d.error === 'string') continue;
+
+        const attributionSource =
+          typeof d.attributionSource === 'string' ? d.attributionSource : 'unknown';
+        const authoredBy = typeof d.authoredBy === 'string' ? d.authoredBy.trim() : '';
+        const from = typeof d.from === 'string' ? d.from.trim() : '';
+        const to = typeof d.to === 'string' ? d.to.trim() : '';
+        if (attributionSource !== 'credential') continue;
+        if (authoredBy !== laneId || from !== laneId) continue;
+        if (to !== originalSender) continue;
+
+        const metaObj =
+          d.metadata && typeof d.metadata === 'object'
+            ? (d.metadata as Record<string, unknown>)
+            : null;
+        const origObj =
+          metaObj?.original && typeof metaObj.original === 'object'
+            ? (metaObj.original as Record<string, unknown>)
+            : null;
+        if (typeof origObj?.requestedTo === 'string') {
+          if (origObj.requestedTo === '*' || origObj.requestedTo !== originalSender) {
+            continue;
+          }
+        }
+        if (typeof d.supersededBy === 'string' && d.supersededBy) continue;
+        if (typeof d.timestamp === 'string' && sinceMs !== null) {
+          const tsMs = parseHytheTimestampMs(d.timestamp);
+          if (tsMs !== null && tsMs < sinceMs) continue;
+        }
+
         const body = typeof d.content === 'string' ? d.content : '';
-        if (body.includes(ringMessageId)) {
-          return { replied: true, replyMessageId: replyId };
+        const summary = typeof d.summary === 'string' ? d.summary : '';
+        if (body.includes(ringMessageId) || summary.includes(ringMessageId)) {
+          return { replied: true, replyMessageId: replyId, pagesFetched, truncated: false };
         }
       }
+
+      const hasMore = rec.hasMore === true;
+      const nextOffset = typeof rec.nextOffset === 'number' ? rec.nextOffset : null;
+      if (!hasMore) {
+        break;
+      }
+      if (page + 1 >= maxPages || nextOffset === null || nextOffset <= offset) {
+        truncated = true;
+        break;
+      }
+      offset = nextOffset;
     }
-    return { replied: false };
+
+    return { replied: false, pagesFetched, truncated };
   }
 
   private async callTool(

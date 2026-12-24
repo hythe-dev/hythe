@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { expandHomePath } from './secrets.js';
+import { loadAndVerifyTrialLaneBundle } from './trial-enforcement.js';
 import type { DoorbellConfig, LaneConfig } from './types.js';
 
 export const BARE_SHELL_COMMANDS = new Set([
@@ -22,35 +23,54 @@ export const BARE_SHELL_COMMANDS = new Set([
 export const DEFAULT_ALLOWED_SENDERS = ['claude-desktop-ws01', 'grok'];
 export const DEFAULT_ALLOWED_MESSAGE_TYPES = ['task', 'query'];
 
+/** Upper bound on freshness window (7 days) so dedupe retention strictly dominates eligibility (F7). */
+export const MAX_ALLOWED_MESSAGE_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+/** Upper bound on future clock skew (5 minutes). */
+export const MAX_ALLOWED_FUTURE_SKEW_MS = 5 * 60 * 1000;
+
 export const ASK_TOMAS_FIRST_LIMITS =
   'Limits: ask Tomas first before installs/restarts/merges/deletes, Pavilion/n8n changes, external sends/posts, sudo, or printing secrets.';
 
 export const READ_AND_REPLY_ONLY_LIMITS =
-  'Limits: read-and-reply only (enforced: no shell, no file writes); cite messageId in your Hythe reply.';
+  'Limits: read-and-reply trial lane (no shell, no file writes); cite messageId in your Hythe reply.';
 
 /**
- * Default lane table (Exchange 2 safety baseline):
- * - ALL current WS01 lanes are DISABLED by default (`enabled: false`) because
- *   claude-hythe, claude-portal, claude-ascend, codex-hythe, codex-portal, and agy-hythe
- *   all run with permission-bypass flags, and codex-ascend still needs native queue verification.
- * - First trial uses a NEW dedicated enforced read-and-reply-only lane (`doorbell-trial-claude`),
- *   also disabled by default until Tomas explicitly approves starting it.
+ * Default lane table (Rev 3 safety baseline):
+ * - tmux typing delivery has been REMOVED entirely (F1).
+ * - ALL 8 lanes (including all 7 current WS01 lanes AND `doorbell-trial-claude`) are
+ *   DISABLED by default (`enabled: false`).
+ * - `doorbell-trial-claude` uses native `claude-channel` (MCP channel server over an
+ *   owner-only Unix socket outside `/tmp`, zero permission relay, bound to the validated
+ *   restricted trial bundle).
+ * - Codex lanes use `codex-queue` (NEVER `--resume`).
+ * - Permission-bypassing Claude lanes and `agy-hythe` are `unavailable`.
  */
 export const DEFAULT_LANES: LaneConfig[] = [
   {
     agentId: 'doorbell-trial-claude',
-    deliveryMode: 'tmux-fallback',
+    deliveryMode: 'claude-channel',
     tmuxTarget: 'doorbell-trial:0.0',
     enabled: false,
     expectedCommands: ['claude'],
     permissionBypassing: false,
     enforcedReadAndReplyOnly: true,
+    agentKeyFile: '~/.config/hythe/credentials/doorbell-trial-claude.key',
+    claudeChannel: {
+      socketPath: '~/.local/state/hythe-wsl-direct-doorbell/channels/doorbell-trial-claude.sock',
+      bindingTokenFile: '~/.config/hythe/doorbell-trial/channel-binding.token',
+      trialBundle: {
+        settingsFile: '~/.config/hythe/doorbell-trial/settings.json',
+        mcpConfigFile: '~/.config/hythe/doorbell-trial/mcp-config.json',
+        launchScriptFile: '~/.config/hythe/doorbell-trial/launch-trial-lane.sh',
+      },
+      timeoutMs: 5_000,
+    },
     limitsText: READ_AND_REPLY_ONLY_LIMITS,
   },
-  // Existing WS01 lanes — ALL disabled by default (permission-bypassing lanes cannot use tmux fallback)
+  // Existing WS01 lanes — ALL disabled by default
   {
     agentId: 'claude-hythe',
-    deliveryMode: 'claude-channel-unavailable',
+    deliveryMode: 'unavailable',
     tmuxTarget: 'claude-hythe:0.0',
     enabled: false,
     expectedCommands: ['claude'],
@@ -67,7 +87,7 @@ export const DEFAULT_LANES: LaneConfig[] = [
   },
   {
     agentId: 'agy-hythe',
-    deliveryMode: 'claude-channel-unavailable',
+    deliveryMode: 'unavailable',
     tmuxTarget: 'agy-hythe:0.0',
     enabled: false,
     expectedCommands: ['agy'],
@@ -75,7 +95,7 @@ export const DEFAULT_LANES: LaneConfig[] = [
   },
   {
     agentId: 'claude-portal',
-    deliveryMode: 'claude-channel-unavailable',
+    deliveryMode: 'unavailable',
     tmuxTarget: 'claude-portal:0.0',
     enabled: false,
     expectedCommands: ['claude'],
@@ -94,7 +114,7 @@ export const DEFAULT_LANES: LaneConfig[] = [
   },
   {
     agentId: 'claude-ascend',
-    deliveryMode: 'claude-channel-unavailable',
+    deliveryMode: 'unavailable',
     tmuxTarget: 'ascend-site:0.0',
     enabled: false,
     expectedCommands: ['claude'],
@@ -127,6 +147,25 @@ export function loadConfigFile(configPath: string): DoorbellConfig {
 
 export function normalizeConfig(raw: Partial<DoorbellConfig>): DoorbellConfig {
   const stateDir = defaultStateDir();
+  const normalizeLane = (lane: LaneConfig): LaneConfig => ({
+    ...lane,
+    agentKeyFile: lane.agentKeyFile ? expandHomePath(lane.agentKeyFile) : undefined,
+    expectedCommands: [...lane.expectedCommands],
+    codexQueue: lane.codexQueue ? { ...lane.codexQueue } : undefined,
+    claudeChannel: lane.claudeChannel
+      ? {
+          ...lane.claudeChannel,
+          socketPath: expandHomePath(lane.claudeChannel.socketPath),
+          bindingTokenFile: expandHomePath(lane.claudeChannel.bindingTokenFile),
+          trialBundle: {
+            settingsFile: expandHomePath(lane.claudeChannel.trialBundle.settingsFile),
+            mcpConfigFile: expandHomePath(lane.claudeChannel.trialBundle.mcpConfigFile),
+            launchScriptFile: expandHomePath(lane.claudeChannel.trialBundle.launchScriptFile),
+          },
+        }
+      : undefined,
+  });
+
   const cfg: DoorbellConfig = {
     tenantId: raw.tenantId ?? 'default',
     messageHubWsUrl: raw.messageHubWsUrl ?? 'ws://100.122.194.64:3004',
@@ -140,18 +179,7 @@ export function normalizeConfig(raw: Partial<DoorbellConfig>): DoorbellConfig {
     allowedMessageTypes: raw.allowedMessageTypes
       ? [...raw.allowedMessageTypes]
       : [...DEFAULT_ALLOWED_MESSAGE_TYPES],
-    lanes: raw.lanes
-      ? raw.lanes.map((lane) => ({
-          ...lane,
-          agentKeyFile: lane.agentKeyFile ? expandHomePath(lane.agentKeyFile) : undefined,
-          expectedCommands: [...lane.expectedCommands],
-          codexQueue: lane.codexQueue ? { ...lane.codexQueue } : undefined,
-        }))
-      : DEFAULT_LANES.map((lane) => ({
-          ...lane,
-          expectedCommands: [...lane.expectedCommands],
-          codexQueue: lane.codexQueue ? { ...lane.codexQueue } : undefined,
-        })),
+    lanes: raw.lanes ? raw.lanes.map(normalizeLane) : DEFAULT_LANES.map(normalizeLane),
     maxRingsPerHourPerLane: raw.maxRingsPerHourPerLane ?? 6,
     rateLimitWindowMs: raw.rateLimitWindowMs ?? 3_600_000,
     maxMessageAgeMs: raw.maxMessageAgeMs ?? 900_000,
@@ -163,11 +191,13 @@ export function normalizeConfig(raw: Partial<DoorbellConfig>): DoorbellConfig {
     reconnectMaxMs: raw.reconnectMaxMs ?? 30_000,
     pendingPollIntervalMs: raw.pendingPollIntervalMs ?? 1_500,
     maxHoldMs: raw.maxHoldMs ?? 300_000,
-    enterDelayMs: raw.enterDelayMs ?? 120,
     postDeliverDelayMs: raw.postDeliverDelayMs ?? 250,
     httpTimeoutMs: raw.httpTimeoutMs ?? 10_000,
     replyTimeoutMs: raw.replyTimeoutMs ?? 120_000,
     replyPollIntervalMs: raw.replyPollIntervalMs ?? 5_000,
+    maxReconcilePages: raw.maxReconcilePages ?? 10,
+    maxReplySearchPages: raw.maxReplySearchPages ?? 10,
+    dedupeMaxEntries: raw.dedupeMaxEntries ?? 10_000,
   };
 
   validateConfig(cfg);
@@ -222,19 +252,50 @@ export function validateConfig(cfg: DoorbellConfig): void {
     }
     seenLanes.add(lane.agentId);
 
+    const modeRaw = lane.deliveryMode as string;
+    if (modeRaw === 'tmux-fallback') {
+      throw new Error(
+        `Lane ${lane.agentId}: deliveryMode "tmux-fallback" has been removed (PTY check-to-Enter race cannot be closed; use native claude-channel or codex-queue)`,
+      );
+    }
     if (
       lane.deliveryMode !== 'codex-queue' &&
-      lane.deliveryMode !== 'tmux-fallback' &&
-      lane.deliveryMode !== 'claude-channel-unavailable'
+      lane.deliveryMode !== 'claude-channel' &&
+      lane.deliveryMode !== 'unavailable'
     ) {
-      throw new Error(`Unsupported deliveryMode "${lane.deliveryMode}" for lane ${lane.agentId}`);
+      throw new Error(`Unsupported deliveryMode "${modeRaw}" for lane ${lane.agentId}`);
     }
 
-    // Exchange 2 safety invariant: tmux typing fallback MUST NEVER be enabled on a permission-bypassing lane.
-    if (lane.enabled && lane.deliveryMode === 'tmux-fallback' && lane.permissionBypassing) {
-      throw new Error(
-        `Lane ${lane.agentId} cannot enable tmux-fallback while permissionBypassing is true (check-to-Enter race is unsafe on bypassing lanes)`,
-      );
+    if (lane.enabled && lane.deliveryMode === 'unavailable') {
+      throw new Error(`Lane ${lane.agentId} cannot be enabled while deliveryMode is "unavailable"`);
+    }
+
+    if (lane.enabled && lane.deliveryMode === 'claude-channel') {
+      if (lane.permissionBypassing) {
+        throw new Error(
+          `Lane ${lane.agentId} cannot enable claude-channel while permissionBypassing is true`,
+        );
+      }
+      if (!lane.enforcedReadAndReplyOnly) {
+        throw new Error(
+          `Lane ${lane.agentId} cannot enable claude-channel without enforcedReadAndReplyOnly: true`,
+        );
+      }
+      if (
+        !lane.claudeChannel?.socketPath ||
+        !lane.claudeChannel?.bindingTokenFile ||
+        !lane.claudeChannel?.trialBundle
+      ) {
+        throw new Error(
+          `Enabled claude-channel lane ${lane.agentId} requires claudeChannel.{socketPath, bindingTokenFile, trialBundle}`,
+        );
+      }
+      const bundle = loadAndVerifyTrialLaneBundle(lane.claudeChannel.trialBundle, lane.agentId);
+      if (!bundle.valid) {
+        throw new Error(
+          `Enabled claude-channel lane ${lane.agentId} failed trial bundle validation: ${bundle.errors.join('; ')}`,
+        );
+      }
     }
 
     if (lane.enabled && lane.deliveryMode === 'codex-queue') {
@@ -260,13 +321,37 @@ export function validateConfig(cfg: DoorbellConfig): void {
   if (cfg.maxRingsPerHourPerLane < 1) {
     throw new Error('maxRingsPerHourPerLane must be >= 1');
   }
-  if (cfg.maxMessageAgeMs < 1_000) {
-    throw new Error('maxMessageAgeMs must be >= 1000ms');
+  if (cfg.maxMessageAgeMs < 1_000 || cfg.maxMessageAgeMs > MAX_ALLOWED_MESSAGE_AGE_MS) {
+    throw new Error(
+      `maxMessageAgeMs must be between 1000ms and ${MAX_ALLOWED_MESSAGE_AGE_MS}ms (7 days)`,
+    );
+  }
+  if (cfg.maxFutureSkewMs < 0 || cfg.maxFutureSkewMs > MAX_ALLOWED_FUTURE_SKEW_MS) {
+    throw new Error(
+      `maxFutureSkewMs must be between 0ms and ${MAX_ALLOWED_FUTURE_SKEW_MS}ms (5 minutes)`,
+    );
   }
   if (cfg.heartbeatIntervalMs < 50 || cfg.heartbeatIntervalMs > 50_000) {
     throw new Error('heartbeatIntervalMs must be between 50ms and 50000ms (server timeout is 60s)');
   }
   if (cfg.heartbeatAckTimeoutMs < 20 || cfg.heartbeatAckTimeoutMs >= cfg.heartbeatIntervalMs * 2) {
     throw new Error('heartbeatAckTimeoutMs must be >= 20ms and < 2 * heartbeatIntervalMs');
+  }
+  if (
+    !Number.isInteger(cfg.maxReconcilePages) ||
+    cfg.maxReconcilePages < 1 ||
+    cfg.maxReconcilePages > 50
+  ) {
+    throw new Error('maxReconcilePages must be an integer between 1 and 50');
+  }
+  if (
+    !Number.isInteger(cfg.maxReplySearchPages) ||
+    cfg.maxReplySearchPages < 1 ||
+    cfg.maxReplySearchPages > 50
+  ) {
+    throw new Error('maxReplySearchPages must be an integer between 1 and 50');
+  }
+  if (!Number.isInteger(cfg.dedupeMaxEntries) || cfg.dedupeMaxEntries < 1) {
+    throw new Error('dedupeMaxEntries must be an integer >= 1');
   }
 }
