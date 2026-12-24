@@ -33,12 +33,41 @@ export const REQUIRED_TRIAL_HYTHE_SCOPES = [
 
 export const TRIAL_CHANNEL_SERVER_NAME = 'hythe-doorbell-channel';
 
+export const TRIAL_ALLOWED_TOOLS_CSV = ALLOWED_TRIAL_HYTHE_TOOLS.join(',');
+export const TRIAL_DISALLOWED_TOOLS_CSV = [
+  'Bash',
+  'Edit',
+  'Write',
+  'MultiEdit',
+  'NotebookEdit',
+  'Read',
+  'Glob',
+  'Grep',
+  'WebFetch',
+  'WebSearch',
+  'Agent',
+  'Task',
+  'mcp__hythe__create_entities',
+  'mcp__hythe__add_observations',
+  'mcp__hythe__create_relations',
+  'mcp__hythe__delete_entity',
+  'mcp__hythe__archive_messages',
+  'mcp__hythe__register_agent',
+  'mcp__hythe__unregister_agent',
+  'mcp__hythe__checkpoint',
+].join(',');
+
+/** Strict top-level key allowlist for trial `settings.json` (rejects hooks, plugins, marketplaces, etc. — N1). */
+const ALLOWED_SETTINGS_TOP_KEYS = new Set(['permissions']);
+const ALLOWED_PERMISSIONS_KEYS = new Set(['defaultMode', 'allow', 'deny']);
+
 export interface TrialSettingsShape {
   permissions?: {
     defaultMode?: string;
     allow?: string[];
     deny?: string[];
   };
+  [key: string]: unknown;
 }
 
 export interface TrialMcpServerEntry {
@@ -60,8 +89,8 @@ export interface TrialValidationResult {
 
 /**
  * Computes a deterministic SHA-256 hash over the raw trial bundle files so the
- * doorbell service and the restricted lane's MCP channel server can confirm they
- * are bound to the exact same validated bundle configuration.
+ * supervisor, the doorbell service, and the restricted lane's MCP channel server
+ * can confirm they are bound to the exact same validated bundle configuration.
  */
 export function computeTrialBundleHash(input: {
   settingsRaw: string;
@@ -80,19 +109,122 @@ export function computeTrialBundleHash(input: {
 }
 
 /**
- * Validates that a dedicated trial lane's settings.json, mcp-config.json, and
- * launch script strictly declare read-and-reply-only boundaries and the custom
- * Claude MCP channel server (no shell, no file writes, no permission bypass,
- * no extra MCP servers, no permission relay).
- *
- * HONEST SCOPE NOTE (F2):
- * This validator verifies the bundle files on disk and computes a binding hash
- * checked against the running MCP channel peer. It is static template/config
- * verification + trusted-channel binding — NOT runtime proof of Claude Code's
- * internal permission engine or Hythe server-side credential scopes. Moreover,
- * allowing `mcp__hythe__send_ai_message` + `message:send` permits new messages
- * as well as replies; argument-level reply-only enforcement requires a separate
- * constrained reply-only MCP bridge (see README).
+ * Verifies a live process's `/proc/<pid>/cmdline` argv array to ensure it was
+ * launched with all required restricted Claude Code flags and ZERO bypass, hook,
+ * or extra-plugin flags (N1).
+ */
+export function verifyRestrictedSessionArgv(
+  argv: readonly string[],
+  expectedPaths?: { settingsFile?: string; mcpConfigFile?: string },
+): { valid: boolean; errors: string[] } {
+  const errors: string[] = [];
+  if (!Array.isArray(argv) || argv.length < 2) {
+    return { valid: false, errors: ['Session argv is empty or missing flags'] };
+  }
+
+  const hasFlag = (flag: string): boolean => argv.includes(flag);
+  const getFlagValue = (flag: string): string | null => {
+    for (let i = 0; i < argv.length; i++) {
+      if (argv[i] === flag && i + 1 < argv.length) {
+        return argv[i + 1];
+      }
+      if (argv[i].startsWith(`${flag}=`)) {
+        return argv[i].slice(flag.length + 1);
+      }
+    }
+    return null;
+  };
+
+  // Forbid any permission-bypass, plugin-loading, or extra-dir flags.
+  const forbiddenFlags = [
+    '--dangerously-skip-permissions',
+    '--allow-dangerously-skip-permissions',
+    '--plugin-dir',
+    '--add-dir',
+    '--hooks',
+  ];
+  for (const arg of argv) {
+    for (const forbidden of forbiddenFlags) {
+      if (arg === forbidden || arg.startsWith(`${forbidden}=`)) {
+        errors.push(`Session argv contains forbidden flag: ${forbidden}`);
+      }
+    }
+    if (arg === 'bypassPermissions') {
+      errors.push('Session argv contains forbidden permission mode: bypassPermissions');
+    }
+  }
+
+  if (!hasFlag('--restricted')) errors.push('Session argv missing --restricted');
+  if (getFlagValue('--tools') !== '') errors.push('Session argv missing --tools ""');
+  if (getFlagValue('--permission-mode') !== 'dontAsk') {
+    errors.push('Session argv missing --permission-mode dontAsk');
+  }
+  if (!hasFlag('--disable-slash-commands')) {
+    errors.push('Session argv missing --disable-slash-commands');
+  }
+  if (!hasFlag('--strict-mcp-config')) {
+    errors.push('Session argv missing --strict-mcp-config');
+  }
+  if (
+    getFlagValue('--dangerously-load-development-channels') !==
+    `server:${TRIAL_CHANNEL_SERVER_NAME}`
+  ) {
+    errors.push(
+      `Session argv missing --dangerously-load-development-channels server:${TRIAL_CHANNEL_SERVER_NAME}`,
+    );
+  }
+  const settingsVal = getFlagValue('--settings');
+  if (!settingsVal) {
+    errors.push('Session argv missing --settings');
+  } else if (expectedPaths?.settingsFile && path.resolve(settingsVal) !== path.resolve(expectedPaths.settingsFile)) {
+    errors.push('Session argv --settings path does not match pinned trial settingsFile');
+  }
+
+  const mcpVal = getFlagValue('--mcp-config');
+  if (!mcpVal) {
+    errors.push('Session argv missing --mcp-config');
+  } else if (expectedPaths?.mcpConfigFile && path.resolve(mcpVal) !== path.resolve(expectedPaths.mcpConfigFile)) {
+    errors.push('Session argv --mcp-config path does not match pinned trial mcpConfigFile');
+  }
+
+  const allowedVal = getFlagValue('--allowedTools');
+  if (!allowedVal) {
+    errors.push('Session argv missing --allowedTools');
+  } else {
+    const allowedSet = new Set<string>(ALLOWED_TRIAL_HYTHE_TOOLS);
+    for (const tool of allowedVal.split(',').map((t) => t.trim()).filter(Boolean)) {
+      if (!allowedSet.has(tool)) {
+        errors.push(`Session argv --allowedTools contains disallowed tool: ${tool}`);
+      }
+    }
+  }
+
+  const disallowedVal = getFlagValue('--disallowedTools');
+  if (!disallowedVal) {
+    errors.push('Session argv missing --disallowedTools');
+  } else {
+    const disallowedList = disallowedVal.split(',').map((t) => t.trim());
+    for (const reqDenied of REQUIRED_DENIED_TOOLS) {
+      if (!disallowedList.includes(reqDenied)) {
+        errors.push(`Session argv --disallowedTools missing required denied tool: ${reqDenied}`);
+      }
+    }
+  }
+
+  return { valid: errors.length === 0, errors };
+}
+
+/**
+ * Validates a dedicated trial lane's `settings.json`, `mcp-config.json`, and
+ * `launch-trial-lane.sh`:
+ * - Rejects ANY extra top-level keys in `settings.json` (including `hooks`, `SessionStart`,
+ *   `plugins`, `enabledPlugins`, `extraKnownMarketplaces`, etc. — N1).
+ * - Requires `defaultMode: "dontAsk"`, strict allowlist subset of `ALLOWED_TRIAL_HYTHE_TOOLS`,
+ *   all `REQUIRED_DENIED_TOOLS` denied, and zero channel tools allowed.
+ * - Requires `mcpConfig` to contain ONLY `hythe` and `hythe-doorbell-channel` bound to
+ *   `expectedAgentId`, `--socket`, and `--binding-record-file`.
+ * - Requires `launchScript` to invoke the trusted `trial-launcher` supervisor (or pinned
+ *   restricted flags) with ZERO permission-bypass, hook, or plugin flags.
  */
 export function validateTrialLaneBundle(input: {
   settings: TrialSettingsShape;
@@ -101,119 +233,149 @@ export function validateTrialLaneBundle(input: {
   expectedAgentId: string;
 }): TrialValidationResult {
   const errors: string[] = [];
-  const perms = input.settings?.permissions;
 
-  if (!perms || perms.defaultMode !== 'dontAsk') {
-    errors.push('settings.permissions.defaultMode must be "dontAsk"');
+  if (!input.settings || typeof input.settings !== 'object' || Array.isArray(input.settings)) {
+    return { valid: false, errors: ['settings must be a JSON object'] };
   }
 
-  const allow = Array.isArray(perms?.allow) ? perms.allow : [];
-  const deny = Array.isArray(perms?.deny) ? perms.deny : [];
-  const allowedSet = new Set<string>(ALLOWED_TRIAL_HYTHE_TOOLS);
-
-  if (allow.length === 0) {
-    errors.push('settings.permissions.allow must list allowed Hythe read+reply tools');
-  }
-  for (const tool of allow) {
-    if (!allowedSet.has(tool)) {
-      errors.push(`Disallowed tool found in permissions.allow: ${tool}`);
-    }
-    if (tool.includes(TRIAL_CHANNEL_SERVER_NAME)) {
-      errors.push(`Channel server must expose zero tools; remove ${tool} from permissions.allow`);
+  // N1: Reject extra top-level keys in settings.json (blocks hooks/SessionStart/plugins/marketplaces).
+  for (const key of Object.keys(input.settings)) {
+    if (!ALLOWED_SETTINGS_TOP_KEYS.has(key)) {
+      errors.push(
+        `settings.json contains forbidden top-level key "${key}" (hooks, plugins, and extra settings are disallowed in restricted trial bundle)`,
+      );
     }
   }
-  for (const requiredDenied of REQUIRED_DENIED_TOOLS) {
-    if (!deny.includes(requiredDenied)) {
-      errors.push(`Required denied tool missing from permissions.deny: ${requiredDenied}`);
+
+  const perms = input.settings.permissions;
+  if (!perms || typeof perms !== 'object' || Array.isArray(perms)) {
+    errors.push('settings.permissions must be an object');
+  } else {
+    for (const pKey of Object.keys(perms as Record<string, unknown>)) {
+      if (!ALLOWED_PERMISSIONS_KEYS.has(pKey)) {
+        errors.push(`settings.permissions contains disallowed key "${pKey}"`);
+      }
+    }
+    if (perms.defaultMode !== 'dontAsk') {
+      errors.push('settings.permissions.defaultMode must be "dontAsk"');
+    }
+
+    const allow = Array.isArray(perms.allow) ? perms.allow : [];
+    const deny = Array.isArray(perms.deny) ? perms.deny : [];
+    const allowedSet = new Set<string>(ALLOWED_TRIAL_HYTHE_TOOLS);
+
+    if (allow.length === 0) {
+      errors.push('settings.permissions.allow must list allowed Hythe read+reply tools');
+    }
+    for (const tool of allow) {
+      if (typeof tool !== 'string' || !allowedSet.has(tool)) {
+        errors.push(`Disallowed tool found in permissions.allow: ${String(tool)}`);
+      }
+      if (typeof tool === 'string' && tool.includes(TRIAL_CHANNEL_SERVER_NAME)) {
+        errors.push(`Channel server must expose zero tools; remove ${tool} from permissions.allow`);
+      }
+    }
+    for (const requiredDenied of REQUIRED_DENIED_TOOLS) {
+      if (!deny.includes(requiredDenied)) {
+        errors.push(`Required denied tool missing from permissions.deny: ${requiredDenied}`);
+      }
     }
   }
 
   // MCP config must define ONLY `hythe` and `hythe-doorbell-channel` (no extra MCP servers).
   const servers = input.mcpConfig?.mcpServers ?? {};
-  const serverNames = Object.keys(servers).sort();
-  const expectedNames = ['hythe', TRIAL_CHANNEL_SERVER_NAME].sort();
-  if (
-    serverNames.length !== expectedNames.length ||
-    serverNames.some((n, idx) => n !== expectedNames[idx])
-  ) {
-    errors.push(
-      `mcpConfig must contain ONLY "${expectedNames.join('" and "')}" (found: ${serverNames.join(',') || 'none'})`,
-    );
+  if (!servers || typeof servers !== 'object' || Array.isArray(servers)) {
+    errors.push('mcpConfig.mcpServers must be an object');
   } else {
-    const hytheArgs = servers.hythe?.args ?? [];
-    const hytheEnv = servers.hythe?.env ?? {};
-    const hasAgentId =
-      hytheArgs.includes(`HYTHE_AGENT_ID=${input.expectedAgentId}`) ||
-      hytheEnv.HYTHE_AGENT_ID === input.expectedAgentId;
-    const hasExpectedId =
-      hytheArgs.includes(`HYTHE_EXPECTED_AGENT_ID=${input.expectedAgentId}`) ||
-      hytheEnv.HYTHE_EXPECTED_AGENT_ID === input.expectedAgentId;
-    if (!hasAgentId) {
-      errors.push(`mcpConfig hythe server must bind HYTHE_AGENT_ID=${input.expectedAgentId}`);
-    }
-    if (!hasExpectedId) {
+    const serverNames = Object.keys(servers).sort();
+    const expectedNames = ['hythe', TRIAL_CHANNEL_SERVER_NAME].sort();
+    if (
+      serverNames.length !== expectedNames.length ||
+      serverNames.some((n, idx) => n !== expectedNames[idx])
+    ) {
       errors.push(
-        `mcpConfig hythe server must bind HYTHE_EXPECTED_AGENT_ID=${input.expectedAgentId}`,
+        `mcpConfig must contain ONLY "${expectedNames.join('" and "')}" (found: ${serverNames.join(',') || 'none'})`,
       );
-    }
+    } else {
+      const hytheArgs = servers.hythe?.args ?? [];
+      const hytheEnv = servers.hythe?.env ?? {};
+      const hasAgentId =
+        hytheArgs.includes(`HYTHE_AGENT_ID=${input.expectedAgentId}`) ||
+        hytheEnv.HYTHE_AGENT_ID === input.expectedAgentId;
+      const hasExpectedId =
+        hytheArgs.includes(`HYTHE_EXPECTED_AGENT_ID=${input.expectedAgentId}`) ||
+        hytheEnv.HYTHE_EXPECTED_AGENT_ID === input.expectedAgentId;
+      if (!hasAgentId) {
+        errors.push(`mcpConfig hythe server must bind HYTHE_AGENT_ID=${input.expectedAgentId}`);
+      }
+      if (!hasExpectedId) {
+        errors.push(
+          `mcpConfig hythe server must bind HYTHE_EXPECTED_AGENT_ID=${input.expectedAgentId}`,
+        );
+      }
 
-    const ch = servers[TRIAL_CHANNEL_SERVER_NAME];
-    const chArgs = ch?.args ?? [];
-    const chEnv = ch?.env ?? {};
-    const chAgentBound =
-      chArgs.includes(`--agent-id=${input.expectedAgentId}`) ||
-      (chArgs.includes('--agent-id') &&
-        chArgs[chArgs.indexOf('--agent-id') + 1] === input.expectedAgentId) ||
-      chEnv.HYTHE_CHANNEL_AGENT_ID === input.expectedAgentId;
-    if (!chAgentBound) {
-      errors.push(
-        `mcpConfig ${TRIAL_CHANNEL_SERVER_NAME} must bind agentId=${input.expectedAgentId}`,
-      );
-    }
-    const chHasSocket =
-      chArgs.some((a) => a === '--socket' || a.startsWith('--socket=')) ||
-      Boolean(chEnv.HYTHE_CHANNEL_SOCKET);
-    if (!chHasSocket) {
-      errors.push(`mcpConfig ${TRIAL_CHANNEL_SERVER_NAME} must configure --socket / HYTHE_CHANNEL_SOCKET`);
-    }
-    const chHasToken =
-      chArgs.some((a) => a === '--binding-token-file' || a.startsWith('--binding-token-file=')) ||
-      Boolean(chEnv.HYTHE_CHANNEL_BINDING_TOKEN_FILE);
-    if (!chHasToken) {
-      errors.push(
-        `mcpConfig ${TRIAL_CHANNEL_SERVER_NAME} must configure --binding-token-file / HYTHE_CHANNEL_BINDING_TOKEN_FILE`,
-      );
+      const ch = servers[TRIAL_CHANNEL_SERVER_NAME];
+      const chArgs = ch?.args ?? [];
+      const chEnv = ch?.env ?? {};
+      const chAgentBound =
+        chArgs.includes(`--agent-id=${input.expectedAgentId}`) ||
+        (chArgs.includes('--agent-id') &&
+          chArgs[chArgs.indexOf('--agent-id') + 1] === input.expectedAgentId) ||
+        chEnv.HYTHE_CHANNEL_AGENT_ID === input.expectedAgentId;
+      if (!chAgentBound) {
+        errors.push(
+          `mcpConfig ${TRIAL_CHANNEL_SERVER_NAME} must bind agentId=${input.expectedAgentId}`,
+        );
+      }
+      const chHasSocket =
+        chArgs.some((a) => a === '--socket' || a.startsWith('--socket=')) ||
+        Boolean(chEnv.HYTHE_CHANNEL_SOCKET);
+      if (!chHasSocket) {
+        errors.push(
+          `mcpConfig ${TRIAL_CHANNEL_SERVER_NAME} must configure --socket / HYTHE_CHANNEL_SOCKET`,
+        );
+      }
+      const chHasBindingRecord =
+        chArgs.some((a) => a === '--binding-record-file' || a.startsWith('--binding-record-file=')) ||
+        Boolean(chEnv.HYTHE_CHANNEL_BINDING_RECORD_FILE);
+      if (!chHasBindingRecord) {
+        errors.push(
+          `mcpConfig ${TRIAL_CHANNEL_SERVER_NAME} must configure --binding-record-file / HYTHE_CHANNEL_BINDING_RECORD_FILE`,
+        );
+      }
     }
   }
 
-  // Launch script hard flags check (inspect non-comment executable lines).
+  // Launch script check (inspect non-comment executable lines).
   const nonCommentScript = input.launchScript
     .split('\n')
     .filter((line) => !line.trim().startsWith('#'))
     .join('\n');
 
   if (
-    /--dangerously-skip-permissions|--allow-dangerously-skip-permissions|bypassPermissions/.test(
+    /--dangerously-skip-permissions|--allow-dangerously-skip-permissions|bypassPermissions|--plugin-dir|--hooks|--add-dir/.test(
       nonCommentScript,
     )
   ) {
-    errors.push('Launch script MUST NOT contain any permission-bypass flag or mode');
+    errors.push(
+      'Launch script MUST NOT contain any permission-bypass, plugin-dir, add-dir, or hook flag',
+    );
   }
-  const requiredFlags = [
-    '--restricted',
-    '--tools ""',
-    '--permission-mode dontAsk',
-    '--disable-slash-commands',
-    '--strict-mcp-config',
-    `--dangerously-load-development-channels server:${TRIAL_CHANNEL_SERVER_NAME}`,
-    '--mcp-config',
-    '--settings',
-    '--allowedTools',
-    '--disallowedTools',
-  ];
-  for (const flag of requiredFlags) {
-    if (!nonCommentScript.includes(flag)) {
-      errors.push(`Launch script missing required enforcement flag: ${flag}`);
+
+  // Launch script must delegate to our trusted `trial-launcher.js` supervisor with pinned flags.
+  if (!nonCommentScript.includes('trial-launcher.js')) {
+    errors.push('Launch script must invoke the trusted trial-launcher.js supervisor');
+  }
+  for (const requiredArg of [
+    '--agent-id',
+    '--socket',
+    '--binding-record-file',
+    '--settings-file',
+    '--mcp-config-file',
+    '--launch-script-file',
+  ]) {
+    if (!nonCommentScript.includes(requiredArg)) {
+      errors.push(`Launch script missing required supervisor argument: ${requiredArg}`);
     }
   }
 
@@ -221,10 +383,9 @@ export function validateTrialLaneBundle(input: {
 }
 
 /**
- * Loads the three trial bundle files from disk, rejects symlinks, validates the
- * declared restrictions via `validateTrialLaneBundle`, and returns the SHA-256
- * bundle hash for authenticated runtime binding between the doorbell service and
- * the `hythe-doorbell-channel` MCP server.
+ * Loads the three trial bundle files from disk, rejects symlinks and group/world-writable
+ * permissions, validates the declared restrictions via `validateTrialLaneBundle`, and returns
+ * the SHA-256 bundle hash.
  */
 export function loadAndVerifyTrialLaneBundle(
   paths: TrialBundlePaths,

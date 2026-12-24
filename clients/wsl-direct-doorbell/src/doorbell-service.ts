@@ -89,11 +89,11 @@ export class DirectDoorbellService {
     const enabledLanes = this.cfg.lanes.filter((l) => l.enabled);
 
     for (const lane of enabledLanes) {
-      // Fail closed at startup if a restricted trial lane's bundle or binding token is invalid (F2).
+      // Fail closed at startup if a restricted trial lane's bundle or supervisor binding path is invalid (N1).
       if (lane.deliveryMode === 'claude-channel' || lane.enforcedReadAndReplyOnly) {
-        if (!lane.claudeChannel?.trialBundle || !lane.claudeChannel?.bindingTokenFile) {
+        if (!lane.claudeChannel?.trialBundle || !lane.claudeChannel?.bindingRecordFile) {
           throw new Error(
-            `Refusing to start restricted lane ${lane.agentId}: missing claudeChannel binding configuration`,
+            `Refusing to start restricted lane ${lane.agentId}: missing claudeChannel bindingRecordFile or trialBundle`,
           );
         }
         const bundleCheck = loadAndVerifyTrialLaneBundle(
@@ -105,10 +105,6 @@ export class DirectDoorbellService {
             `Refusing to start restricted lane ${lane.agentId}: ${bundleCheck.errors.join('; ')}`,
           );
         }
-        readProtectedSecretFile(
-          lane.claudeChannel.bindingTokenFile,
-          `lane(${lane.agentId}).bindingTokenFile`,
-        );
       }
 
       const agentKey = lane.agentKeyFile

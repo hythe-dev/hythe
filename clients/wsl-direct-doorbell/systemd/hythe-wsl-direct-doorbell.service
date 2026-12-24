@@ -1,16 +1,19 @@
 # TEMPLATE ONLY — DO NOT INSTALL OR ENABLE WITHOUT TOMAS'S EXPLICIT APPROVAL.
 # User-level systemd unit (no sudo): ~/.config/systemd/user/hythe-wsl-direct-doorbell.service
 #
-# Runtime Dependencies & PrivateTmp Note (Rev 3 / F1 + F8):
+# Runtime Dependencies & PrivateTmp Note (Rev 4 / F1 + F8 + N1):
 # - tmux typing delivery has been REMOVED entirely; this service NEVER connects to `/tmp/tmux-*`.
 # - What this service still needs access to:
 #   1. Outbound TCP to Hythe Message Hub WebSocket (`ws://100.122.194.64:3004`) and MCP HTTP (`http://100.122.194.64:6174`).
 #   2. Read-only access to `~/.config/hythe/wsl-direct-doorbell.json`, `~/.neural_api_key`,
-#      `~/.config/hythe/credentials/*.key`, and `~/.config/hythe/doorbell-trial/*`.
+#      `~/.config/hythe/credentials/*.key`, `~/.config/hythe/doorbell-trial/*`, and Linux `/proc`
+#      for own-UID restricted-session lineage verification.
 #   3. Read/write access to `~/.local/state/hythe-wsl-direct-doorbell/` (dedupe store, `OFF` file,
-#      JSONL log, and owner-only `0600` Unix sockets in `channels/*.sock` for `claude-channel` lanes).
+#      JSONL log, supervisor-owned `channels/*.launch.json` binding records, and owner-only `0600`
+#      Unix sockets in `channels/*.sock` for `claude-channel` lanes).
 #   4. If a `codex-queue` lane is ever enabled later: `~/.codex/app-server-control/app-server-control.sock`.
-# - Because all required sockets live under `$HOME` (NOT `/tmp`), `PrivateTmp=true` does NOT hide them.
+# - Because all required sockets and binding records live under `$HOME` (NOT `/tmp`),
+#   `PrivateTmp=true` does NOT hide them.
 # - WSL user-namespace caveat: `PrivateTmp=true` in `systemd --user` requires unprivileged mount
 #   namespaces; validate the unit in an isolated test before enabling on WS01 WSL (if user mount
 #   namespaces are restricted in this WSL kernel/systemd setup, remove `PrivateTmp=true` with the

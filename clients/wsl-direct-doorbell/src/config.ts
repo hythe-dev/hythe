@@ -35,13 +35,13 @@ export const READ_AND_REPLY_ONLY_LIMITS =
   'Limits: read-and-reply trial lane (no shell, no file writes); cite messageId in your Hythe reply.';
 
 /**
- * Default lane table (Rev 3 safety baseline):
+ * Default lane table (Rev 4 safety baseline):
  * - tmux typing delivery has been REMOVED entirely (F1).
  * - ALL 8 lanes (including all 7 current WS01 lanes AND `doorbell-trial-claude`) are
  *   DISABLED by default (`enabled: false`).
- * - `doorbell-trial-claude` uses native `claude-channel` (MCP channel server over an
- *   owner-only Unix socket outside `/tmp`, zero permission relay, bound to the validated
- *   restricted trial bundle).
+ * - `doorbell-trial-claude` uses native `claude-channel` bound to a supervisor-owned
+ *   per-launch `bindingRecordFile` (ephemeral mutual HMAC + Linux `/proc` restricted-session
+ *   lineage verification) and owner-only Unix socket outside `/tmp`.
  * - Codex lanes use `codex-queue` (NEVER `--resume`).
  * - Permission-bypassing Claude lanes and `agy-hythe` are `unavailable`.
  */
@@ -57,7 +57,8 @@ export const DEFAULT_LANES: LaneConfig[] = [
     agentKeyFile: '~/.config/hythe/credentials/doorbell-trial-claude.key',
     claudeChannel: {
       socketPath: '~/.local/state/hythe-wsl-direct-doorbell/channels/doorbell-trial-claude.sock',
-      bindingTokenFile: '~/.config/hythe/doorbell-trial/channel-binding.token',
+      bindingRecordFile:
+        '~/.local/state/hythe-wsl-direct-doorbell/channels/doorbell-trial-claude.launch.json',
       trialBundle: {
         settingsFile: '~/.config/hythe/doorbell-trial/settings.json',
         mcpConfigFile: '~/.config/hythe/doorbell-trial/mcp-config.json',
@@ -156,7 +157,10 @@ export function normalizeConfig(raw: Partial<DoorbellConfig>): DoorbellConfig {
       ? {
           ...lane.claudeChannel,
           socketPath: expandHomePath(lane.claudeChannel.socketPath),
-          bindingTokenFile: expandHomePath(lane.claudeChannel.bindingTokenFile),
+          bindingRecordFile: expandHomePath(lane.claudeChannel.bindingRecordFile),
+          expectedSessionExe: lane.claudeChannel.expectedSessionExe
+            ? expandHomePath(lane.claudeChannel.expectedSessionExe)
+            : undefined,
           trialBundle: {
             settingsFile: expandHomePath(lane.claudeChannel.trialBundle.settingsFile),
             mcpConfigFile: expandHomePath(lane.claudeChannel.trialBundle.mcpConfigFile),
@@ -283,11 +287,11 @@ export function validateConfig(cfg: DoorbellConfig): void {
       }
       if (
         !lane.claudeChannel?.socketPath ||
-        !lane.claudeChannel?.bindingTokenFile ||
+        !lane.claudeChannel?.bindingRecordFile ||
         !lane.claudeChannel?.trialBundle
       ) {
         throw new Error(
-          `Enabled claude-channel lane ${lane.agentId} requires claudeChannel.{socketPath, bindingTokenFile, trialBundle}`,
+          `Enabled claude-channel lane ${lane.agentId} requires claudeChannel.{socketPath, bindingRecordFile, trialBundle}`,
         );
       }
       const bundle = loadAndVerifyTrialLaneBundle(lane.claudeChannel.trialBundle, lane.agentId);

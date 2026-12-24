@@ -1,10 +1,21 @@
 import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { ChannelStatusPayload } from './claude-channel-server.js';
-import { expandHomePath, readProtectedSecretFile } from './secrets.js';
+import {
+  computeChannelRequestHmac,
+  computeChannelResponseHmac,
+  isPlainObject,
+  readLaunchBindingRecord,
+  timingSafeHexEqual,
+  verifyProcessLineage,
+  verifyRestrictedSessionProcess,
+  type LaunchBindingRecord,
+} from './launch-binding.js';
+import { expandHomePath } from './secrets.js';
 import { loadAndVerifyTrialLaneBundle } from './trial-enforcement.js';
 import type { DeliveryContext, DeliveryOutcome, LaneConfig } from './types.js';
 
@@ -108,22 +119,44 @@ export class CodexQueueAdapter implements DeliveryAdapter {
   }
 }
 
-function requestUnixSocketJson(opts: {
+interface SignedSocketResponse {
+  statusCode: number;
+  rawBody: string;
+  body: Record<string, unknown>;
+  responseAuthValid: boolean;
+}
+
+/**
+ * Performs a mutual-HMAC-authenticated JSON request over an owner-only Unix socket (N1).
+ * Both the outgoing request AND the incoming raw response bytes are authenticated with
+ * the supervisor's ephemeral per-launch `sessionSecret` and a fresh random `nonce`.
+ */
+function requestSignedUnixSocketJson(opts: {
   socketPath: string;
   method: 'GET' | 'POST';
   urlPath: string;
-  token: string;
+  sessionSecret: string;
   timeoutMs: number;
   body?: Record<string, unknown>;
-}): Promise<{ statusCode: number; body: Record<string, unknown> }> {
+}): Promise<SignedSocketResponse> {
   return new Promise((resolve, reject) => {
-    const payload = opts.body ? JSON.stringify(opts.body) : undefined;
+    const rawPayload = opts.body ? JSON.stringify(opts.body) : '';
+    const nonce = crypto.randomBytes(16).toString('hex');
+    const reqHmac = computeChannelRequestHmac(
+      opts.sessionSecret,
+      opts.method,
+      opts.urlPath,
+      nonce,
+      rawPayload,
+    );
+
     const headers: Record<string, string | number> = {
-      'x-hythe-channel-token': opts.token,
+      'x-hythe-channel-nonce': nonce,
+      'x-hythe-channel-auth': reqHmac,
     };
-    if (payload !== undefined) {
+    if (opts.body !== undefined) {
       headers['Content-Type'] = 'application/json';
-      headers['Content-Length'] = Buffer.byteLength(payload, 'utf8');
+      headers['Content-Length'] = Buffer.byteLength(rawPayload, 'utf8');
     }
 
     const req = http.request(
@@ -138,14 +171,26 @@ function requestUnixSocketJson(opts: {
         const chunks: Buffer[] = [];
         res.on('data', (c: Buffer) => chunks.push(c));
         res.on('end', () => {
-          const raw = Buffer.concat(chunks).toString('utf8');
+          const statusCode = res.statusCode ?? 0;
+          const rawBody = Buffer.concat(chunks).toString('utf8');
+          const resAuthHeader = res.headers['x-hythe-channel-response-auth'];
+          const expectedResHmac = computeChannelResponseHmac(
+            opts.sessionSecret,
+            nonce,
+            statusCode,
+            rawBody,
+          );
+          const responseAuthValid =
+            typeof resAuthHeader === 'string' && timingSafeHexEqual(resAuthHeader, expectedResHmac);
+
           let parsed: Record<string, unknown> = {};
           try {
-            parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+            const candidate = rawBody ? JSON.parse(rawBody) : {};
+            parsed = isPlainObject(candidate) ? candidate : { rawError: 'non_object_json' };
           } catch {
             parsed = { rawError: 'non_json_response' };
           }
-          resolve({ statusCode: res.statusCode ?? 0, body: parsed });
+          resolve({ statusCode, rawBody, body: parsed, responseAuthValid });
         });
       },
     );
@@ -157,8 +202,8 @@ function requestUnixSocketJson(opts: {
       reject(err);
     });
 
-    if (payload !== undefined) {
-      req.write(payload);
+    if (opts.body !== undefined) {
+      req.write(rawPayload);
     }
     req.end();
   });
@@ -189,23 +234,28 @@ function verifyProtectedUnixSocket(socketPath: string): { ok: boolean; reason?: 
 /**
  * Native Claude Code MCP Channel adapter (`notifications/claude/channel`, NO permission relay).
  *
- * Enforces trusted restricted-lane binding on EVERY preflight and delivery (F2 + F6):
+ * Enforces trusted per-launch restricted-session binding on EVERY preflight and delivery (Rev 4 / N1):
  * 1. Requires `lane.permissionBypassing === false` and `lane.enforcedReadAndReplyOnly === true`.
- * 2. Validates the local trial bundle on disk (`loadAndVerifyTrialLaneBundle`) and computes
- *    its SHA-256 `trialBundleHash`.
- * 3. Reads the protected `bindingTokenFile` (0400/0600 non-symlink) and verifies the Unix
- *    socket is owner-only (`0600`) and not a symlink.
- * 4. Queries `GET /status` over the socket to confirm matching `agentId`, matching
- *    `trialBundleHash`, `mcpInitialized === true`, `permissionRelayEnabled === false`,
- *    `toolsExposed === 0`, and `!busy`.
- * 5. Delivers ONLY the fixed `[HYTHE RING]` line via `POST /ring`, returning `unclear` on
- *    timeout/transport interruption so it is NEVER auto-resent.
+ * 2. Validates the local trial bundle on disk (`loadAndVerifyTrialLaneBundle`, rejecting hooks/plugins)
+ *    and computes its SHA-256 `trialBundleHash`.
+ * 3. Reads the supervisor-owned mode-`0600` `bindingRecordFile` and verifies `agentId`,
+ *    `trialBundleHash`, and `socketPath`.
+ * 4. Independently verifies via Linux `/proc/<sessionPid>` that the bound session process is alive,
+ *    owned by the current UID, matches kernel `sessionStartTimeTicks` (blocking PID reuse), matches
+ *    `expectedSessionExe`, and carries ALL required restricted CLI flags in `/proc/<sessionPid>/cmdline`.
+ * 5. Verifies the Unix socket is owner-only (`0600`, non-symlink) and performs mutual-HMAC-signed
+ *    `GET /status` + `POST /ring` (rejecting any peer that cannot sign the response with `sessionSecret`).
+ * 6. Independently verifies via `/proc` that the channel server's `channelPid` is an actual OS
+ *    descendant of `record.sessionPid` (with matching `sessionStartTimeTicks`), that
+ *    `mcpState === 'ready'`, `permissionRelayEnabled === false`, and `toolsExposed === 0`.
+ *
+ * Trust boundary note: Operates within the same-UID local-user trust boundary.
  */
 export class ClaudeChannelAdapter implements DeliveryAdapter {
-  private verifyLaneAndBundle(
+  private verifyLaneAndLaunchBinding(
     lane: LaneConfig,
   ):
-    | { ok: true; socketPath: string; token: string; bundleHash: string; timeoutMs: number }
+    | { ok: true; socketPath: string; record: LaunchBindingRecord; bundleHash: string; timeoutMs: number }
     | { ok: false; outcome: Exclude<DeliveryOutcome, { status: 'delivered' | 'unclear' }> } {
     if (lane.permissionBypassing) {
       return {
@@ -228,13 +278,13 @@ export class ClaudeChannelAdapter implements DeliveryAdapter {
       };
     }
     const cfg = lane.claudeChannel;
-    if (!cfg || !cfg.socketPath || !cfg.bindingTokenFile || !cfg.trialBundle) {
+    if (!cfg || !cfg.socketPath || !cfg.bindingRecordFile || !cfg.trialBundle) {
       return {
         ok: false,
         outcome: {
           status: 'refuse',
           reason: 'missing_claude_channel_binding',
-          detail: 'claude_channel_requires_socket_token_and_trial_bundle',
+          detail: 'claude_channel_requires_socket_bindingRecord_and_trial_bundle',
         },
       };
     }
@@ -251,21 +301,48 @@ export class ClaudeChannelAdapter implements DeliveryAdapter {
       };
     }
 
-    let token: string;
-    try {
-      token = readProtectedSecretFile(cfg.bindingTokenFile, `lane(${lane.agentId}).bindingTokenFile`);
-    } catch (err) {
+    const socketPath = path.resolve(expandHomePath(cfg.socketPath));
+    const recRes = readLaunchBindingRecord(expandHomePath(cfg.bindingRecordFile));
+    if (!recRes.ok) {
       return {
         ok: false,
         outcome: {
           status: 'refuse',
-          reason: 'invalid_channel_binding_token',
-          detail: err instanceof Error ? err.message : 'binding_token_unreadable',
+          reason: recRes.reason,
+          detail: recRes.detail,
+        },
+      };
+    }
+    const record = recRes.record;
+
+    if (
+      record.agentId !== lane.agentId ||
+      record.trialBundleHash !== bundle.bundleHash ||
+      path.resolve(record.socketPath) !== socketPath
+    ) {
+      return {
+        ok: false,
+        outcome: {
+          status: 'refuse',
+          reason: 'launch_binding_mismatch',
+          detail: 'binding_record_agent_bundle_or_socket_mismatch',
         },
       };
     }
 
-    const socketPath = path.resolve(expandHomePath(cfg.socketPath));
+    // Independently verify the bound session process in `/proc/<sessionPid>`.
+    const procCheck = verifyRestrictedSessionProcess(record, cfg.expectedSessionExe);
+    if (!procCheck.ok) {
+      return {
+        ok: false,
+        outcome: {
+          status: 'refuse',
+          reason: procCheck.reason ?? 'session_process_unverified',
+          detail: procCheck.detail ?? 'restricted_session_proc_check_failed',
+        },
+      };
+    }
+
     const sockCheck = verifyProtectedUnixSocket(socketPath);
     if (!sockCheck.ok) {
       return {
@@ -281,7 +358,7 @@ export class ClaudeChannelAdapter implements DeliveryAdapter {
     return {
       ok: true,
       socketPath,
-      token,
+      record,
       bundleHash: bundle.bundleHash,
       timeoutMs: cfg.timeoutMs ?? 5_000,
     };
@@ -290,16 +367,16 @@ export class ClaudeChannelAdapter implements DeliveryAdapter {
   public async preflight(
     lane: LaneConfig,
   ): Promise<Exclude<DeliveryOutcome, { status: 'delivered' | 'unclear' }> | null> {
-    const check = this.verifyLaneAndBundle(lane);
+    const check = this.verifyLaneAndLaunchBinding(lane);
     if (!check.ok) return check.outcome;
 
-    let res: { statusCode: number; body: Record<string, unknown> };
+    let res: SignedSocketResponse;
     try {
-      res = await requestUnixSocketJson({
+      res = await requestSignedUnixSocketJson({
         socketPath: check.socketPath,
         method: 'GET',
         urlPath: '/status',
-        token: check.token,
+        sessionSecret: check.record.sessionSecret,
         timeoutMs: check.timeoutMs,
       });
     } catch {
@@ -307,6 +384,15 @@ export class ClaudeChannelAdapter implements DeliveryAdapter {
         status: 'refuse',
         reason: 'channel_peer_unreachable',
         detail: 'claude_channel_socket_connection_failed',
+      };
+    }
+
+    // Mutual HMAC check (N1): reject any peer that did not sign the exact response bytes!
+    if (!res.responseAuthValid) {
+      return {
+        status: 'refuse',
+        reason: 'channel_response_auth_invalid',
+        detail: 'channel_peer_failed_mutual_hmac_verification',
       };
     }
 
@@ -329,14 +415,38 @@ export class ClaudeChannelAdapter implements DeliveryAdapter {
     if (
       status.protocol !== 'claude/channel' ||
       status.agentId !== lane.agentId ||
+      status.launchId !== check.record.launchId ||
+      status.sessionPid !== check.record.sessionPid ||
       status.trialBundleHash !== check.bundleHash
     ) {
       return {
         status: 'refuse',
         reason: 'channel_recipient_unverified',
-        detail: 'channel_peer_identity_or_bundle_hash_mismatch',
+        detail: 'channel_peer_identity_launch_or_bundle_hash_mismatch',
       };
     }
+
+    // Independently verify via `/proc` that the channel server PID is an OS descendant of sessionPid.
+    if (typeof status.channelPid !== 'number' || !Number.isInteger(status.channelPid)) {
+      return {
+        status: 'refuse',
+        reason: 'channel_pid_invalid',
+        detail: 'channel_status_missing_valid_channel_pid',
+      };
+    }
+    const lineage = verifyProcessLineage(
+      status.channelPid,
+      check.record.sessionPid,
+      check.record.sessionStartTimeTicks,
+    );
+    if (!lineage.ok) {
+      return {
+        status: 'refuse',
+        reason: 'channel_lineage_unverified',
+        detail: lineage.reason ?? 'channel_pid_not_descendant_of_restricted_session',
+      };
+    }
+
     if (status.permissionRelayEnabled !== false || status.toolsExposed !== 0) {
       return {
         status: 'refuse',
@@ -344,11 +454,18 @@ export class ClaudeChannelAdapter implements DeliveryAdapter {
         detail: 'channel_must_not_expose_permission_relay_or_tools',
       };
     }
-    if (status.mcpInitialized !== true) {
+    if (status.mcpState === 'closed') {
+      return {
+        status: 'refuse',
+        reason: 'channel_mcp_closed',
+        detail: 'claude_channel_mcp_transport_closed',
+      };
+    }
+    if (status.mcpState !== 'ready' || status.mcpInitialized !== true) {
       return {
         status: 'hold',
-        reason: 'channel_mcp_not_initialized',
-        detail: 'waiting_for_claude_session_mcp_initialize',
+        reason: 'channel_mcp_not_ready',
+        detail: `waiting_for_mcp_ready_state_${String(status.mcpState ?? 'unknown')}`,
       };
     }
     if (status.busy === true) {
@@ -367,18 +484,19 @@ export class ClaudeChannelAdapter implements DeliveryAdapter {
     line: string,
     ctx: DeliveryContext,
   ): Promise<DeliveryOutcome> {
-    const check = this.verifyLaneAndBundle(lane);
+    const check = this.verifyLaneAndLaunchBinding(lane);
     if (!check.ok) return check.outcome;
 
     try {
-      const res = await requestUnixSocketJson({
+      const res = await requestSignedUnixSocketJson({
         socketPath: check.socketPath,
         method: 'POST',
         urlPath: '/ring',
-        token: check.token,
+        sessionSecret: check.record.sessionSecret,
         timeoutMs: check.timeoutMs,
         body: {
           agentId: lane.agentId,
+          launchId: check.record.launchId,
           tenantId: ctx.tenantId,
           messageId: ctx.messageId,
           sender: ctx.sender,
@@ -387,7 +505,19 @@ export class ClaudeChannelAdapter implements DeliveryAdapter {
         },
       });
 
-      if (res.statusCode === 200 && res.body.delivered === true) {
+      if (!res.responseAuthValid) {
+        return {
+          status: 'unclear',
+          reason: 'channel_response_auth_invalid',
+          detail: 'channel_peer_failed_mutual_hmac_on_deliver',
+        };
+      }
+
+      if (
+        res.statusCode === 200 &&
+        res.body.delivered === true &&
+        res.body.launchId === check.record.launchId
+      ) {
         return { status: 'delivered', detail: 'claude_channel_pushed' };
       }
       if (res.statusCode === 401 || res.statusCode === 403 || res.statusCode === 400) {
@@ -397,16 +527,10 @@ export class ClaudeChannelAdapter implements DeliveryAdapter {
           detail: `claude_channel_http_${res.statusCode}`,
         };
       }
-      if (res.statusCode === 409 || res.statusCode === 503) {
-        return {
-          status: 'unclear',
-          reason: String(res.body.error ?? 'channel_unavailable_at_deliver'),
-          detail: `claude_channel_http_${res.statusCode}`,
-        };
-      }
+      // 409/502/503/504/other after in_progress -> conservative `unclear`, NEVER auto-resend (N2).
       return {
         status: 'unclear',
-        reason: 'channel_unexpected_response',
+        reason: String(res.body.error ?? 'channel_uncertain_delivery'),
         detail: `claude_channel_http_${res.statusCode}`,
       };
     } catch {

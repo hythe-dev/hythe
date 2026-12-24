@@ -45,7 +45,7 @@
       "agentKeyFile": "~/.config/hythe/credentials/doorbell-trial-claude.key",
       "claudeChannel": {
         "socketPath": "~/.local/state/hythe-wsl-direct-doorbell/channels/doorbell-trial-claude.sock",
-        "bindingTokenFile": "~/.config/hythe/doorbell-trial/channel-binding.token",
+        "bindingRecordFile": "~/.local/state/hythe-wsl-direct-doorbell/channels/doorbell-trial-claude.launch.json",
         "trialBundle": {
           "settingsFile": "~/.config/hythe/doorbell-trial/settings.json",
           "mcpConfigFile": "~/.config/hythe/doorbell-trial/mcp-config.json",

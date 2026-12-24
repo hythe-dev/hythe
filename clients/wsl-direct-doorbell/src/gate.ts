@@ -135,8 +135,10 @@ export function formatRingLine(lane: LaneConfig, messageId: string, sender: stri
   }
 
   const limits = (
-    lane.limitsText ??
-    (lane.permissionBypassing ? ASK_TOMAS_FIRST_LIMITS : READ_AND_REPLY_ONLY_LIMITS)
+    lane.deliveryMode === 'claude-channel'
+      ? READ_AND_REPLY_ONLY_LIMITS
+      : (lane.limitsText ??
+        (lane.permissionBypassing ? ASK_TOMAS_FIRST_LIMITS : READ_AND_REPLY_ONLY_LIMITS))
   )
     .replace(/[\r\n\t\x00-\x1f\x7f]/g, ' ')
     .replace(/\s+/g, ' ')

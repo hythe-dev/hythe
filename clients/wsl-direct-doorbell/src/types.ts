@@ -1,10 +1,10 @@
 export type AttributionSource = 'credential' | 'asserted' | 'server-default' | 'unknown' | string;
 
 /**
- * Supported delivery mechanisms (Rev 3):
+ * Supported delivery mechanisms (Rev 4):
  * - `codex-queue`: native `codex queue --thread <THREAD> --message <TEXT>` (NEVER `--resume`).
  * - `claude-channel`: native Claude Code MCP channel server (`notifications/claude/channel`,
- *   no permission relay, authenticated owner-only Unix socket binding to verified restricted trial bundle).
+ *   no permission relay, mutual-HMAC + OS `/proc` per-launch restricted-session lineage binding).
  * - `unavailable`: fail-closed placeholder for lanes without a verified safe push mechanism.
  *
  * NOTE (F1): `tmux-fallback` / tmux typing delivery has been REMOVED entirely because
@@ -34,15 +34,25 @@ export interface TrialBundlePaths {
 export interface ClaudeChannelConfig {
   /**
    * Owner-only (`0600` in `0700` dir) Unix domain socket path exposed by the
-   * `hythe-doorbell-channel` MCP server running inside the restricted Claude session.
+   * `hythe-doorbell-channel` MCP server running as a verified child of the restricted session.
    * Placed under `~/.local/state/hythe-wsl-direct-doorbell/channels/` (NOT `/tmp`) so
    * `PrivateTmp=true` in the systemd unit does not hide it.
    */
   socketPath: string;
-  /** Mode 0400/0600 non-symlink shared binding token file authenticating the channel peer. */
-  bindingTokenFile: string;
+  /**
+   * Mode `0600` non-symlink per-launch binding record owned and written by the trusted
+   * `trial-launcher` supervisor when it spawns the restricted session, and deleted on exit.
+   * Contains the ephemeral `launchId`, 256-bit `sessionSecret` (for mutual HMAC),
+   * `sessionPid`, `sessionStartTimeTicks`, `expectedSessionExe`, `socketPath`, and `trialBundleHash`.
+   */
+  bindingRecordFile: string;
   /** Paths to the restricted trial lane bundle validated before startup and on every delivery. */
   trialBundle: TrialBundlePaths;
+  /**
+   * Optional expected realpath of the restricted session executable (defaults to resolving
+   * `claude` on PATH if omitted; tests pin `process.execPath` for fake-host lineage tests).
+   */
+  expectedSessionExe?: string;
   /** Request timeout in ms for local Unix socket calls (default: 5000). */
   timeoutMs?: number;
 }
@@ -60,7 +70,7 @@ export interface LaneConfig {
   expectedCommands: string[];
   /** True for permission-bypassing lanes (--dangerously-skip-permissions / --dangerously-bypass-approvals-and-sandbox). */
   permissionBypassing: boolean;
-  /** True ONLY when the lane requires a validated restricted trial bundle binding before delivery. */
+  /** True ONLY when the lane requires a validated restricted trial bundle + per-launch lineage binding. */
   enforcedReadAndReplyOnly?: boolean;
   /** Configuration for deliveryMode === "codex-queue". */
   codexQueue?: CodexQueueConfig;
@@ -68,7 +78,7 @@ export interface LaneConfig {
   claudeChannel?: ClaudeChannelConfig;
   /** Optional per-lane 0400/0600 agent credential key file (sent as x-hythe-agent-key). */
   agentKeyFile?: string;
-  /** Optional custom limits suffix override (single-line, no secrets). */
+  /** Optional custom limits suffix override (single-line, no secrets; ignored by claude-channel which enforces canonical limits). */
   limitsText?: string;
 }
 

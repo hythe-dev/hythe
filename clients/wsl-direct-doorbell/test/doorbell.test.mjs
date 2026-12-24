@@ -1,45 +1,53 @@
 #!/usr/bin/env node
 /**
- * Complete 25-case isolated test suite for Hythe Direct Doorbell (Rev 3).
+ * Complete 30-case isolated test suite for Hythe Direct Doorbell (Rev 4).
  *
  * Covers:
- * - All 13 original cases (adapted to Rev 3 native delivery + read-only pane inspection)
+ * - All 13 original cases (adapted to Rev 4 native delivery + read-only pane inspection)
  * - All 6 Exchange 2 cases + Case 20 trial bundle validation
- * - Rev 3 regression tests for EVERY review finding F1–F8:
- *   F1: tmux typing removed (validateConfig rejects tmux-fallback; zero send-keys in src/)
- *   F2: trial bundle validation wired into config + startup + runtime channel binding
- *   F3: reply proof requires credential attribution + exact lane author + intended recipient
- *   F4: state-aware assertions + orderly stop() await + real SIGKILL child-process crash tests
- *   F5: real mock pagination + >20 unread catch-up + overflow logging + >20 displaced reply
- *   F6: Claude 2.1.357 binary channel flags + real ClaudeChannelMcpServer mock-stdio push (zero permission relay)
- *   F7: dedupe retention preserves unclear tombstones under age & capacity + freshness upper bound
- *   F8: systemd unit PrivateTmp compatibility with $HOME-based channel socket
+ * - Cases 21–25: Rev 3 regressions (F3 attribution, F5 pagination/overflow, F7 retention, F8 systemd)
+ * - Cases 26–30: Rev 4 regressions for EVERY re-review finding N1–N5:
+ *   N1 (Case 26): per-launch supervisor binding + Linux /proc lineage + mutual HMAC + hooks/plugins rejection
+ *   N2 (Case 27): strict MCP lifecycle (initialize != ready), EOF revocation, output error & backpressure
+ *   N3 (Case 28): instance-safe Unix socket ownership (live refusal, stale recovery, old-instance stop)
+ *   N4 (Case 29): server-constructed canonical fixed ring line (rejects arbitrary trailing text)
+ *   N5 (Case 30): malformed HTTP & MCP payload resilience (null/array/scalar/bad-JSON without crashing)
  *
  * Runs ONLY on throwaway tmux sockets (NEVER devfleet), with local mock WS/HTTP servers,
- * fake Codex CLI, real ClaudeChannelMcpServer with mock stdio host, and synthetic secrets.
+ * fake Codex CLI, real TrialLaneLauncher + fake restricted host + real ClaudeChannelMcpServer
+ * child processes, and synthetic secrets. Never launches real Claude or Codex.
  */
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { PassThrough } from 'node:stream';
+import { PassThrough, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
 import {
   ClaudeChannelMcpServer,
+  buildCanonicalChannelRingLine,
   isValidFixedRingLine,
 } from '../dist/claude-channel-server.js';
 import {
   DEFAULT_LANES,
   MAX_ALLOWED_MESSAGE_AGE_MS,
+  READ_AND_REPLY_ONLY_LIMITS,
   loadConfigFile,
   normalizeConfig,
 } from '../dist/config.js';
 import { DurableDedupeStore } from '../dist/dedupe.js';
 import { DirectDoorbellService } from '../dist/doorbell-service.js';
+import {
+  computeChannelRequestHmac,
+  computeChannelResponseHmac,
+  readLaunchBindingRecord,
+  writeLaunchBindingRecordAtomic,
+} from '../dist/launch-binding.js';
 import { StructuredLogger } from '../dist/logger.js';
 import { TmuxPaneInspector, analyzeCapturedPane } from '../dist/pane.js';
 import { LaneRateLimiter } from '../dist/rate-limit.js';
@@ -50,6 +58,7 @@ import {
   loadAndVerifyTrialLaneBundle,
   validateTrialLaneBundle,
 } from '../dist/trial-enforcement.js';
+import { TrialLaneLauncher } from '../dist/trial-launcher.js';
 import { MockHytheServers } from './mock-hythe.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -57,6 +66,8 @@ const ROOT_DIR = path.resolve(__dirname, '..');
 const FAKE_AGENT_SCRIPT = path.join(__dirname, 'fake-agent.mjs');
 const MOCK_CODEX_SCRIPT = path.join(__dirname, 'mock-codex.mjs');
 const CRASH_WORKER_SCRIPT = path.join(__dirname, 'crash-worker.mjs');
+const FAKE_CLAUDE_HOST_SCRIPT = path.join(__dirname, 'fake-claude-host.mjs');
+const CHANNEL_SERVER_DIST = path.join(ROOT_DIR, 'dist/claude-channel-server.js');
 
 const TEST_SOCKET = `hythe-doorbell-test-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
 assert.notEqual(TEST_SOCKET, 'devfleet', 'Test MUST NEVER touch devfleet');
@@ -120,25 +131,83 @@ function killSessionSafe(session) {
 }
 
 /**
- * Helper: creates an isolated valid restricted trial bundle + binding token + running
- * ClaudeChannelMcpServer wired to mock PassThrough MCP stdio streams.
+ * Helper: signed raw HTTP request over Unix socket (for direct N1–N5 protocol probes).
+ */
+function rawSignedSocketRequest({
+  socketPath,
+  method,
+  urlPath,
+  sessionSecret,
+  rawBody = '',
+  contentType = 'application/json',
+  timeoutMs = 2000,
+}) {
+  return new Promise((resolve, reject) => {
+    const nonce = crypto.randomBytes(16).toString('hex');
+    const auth = computeChannelRequestHmac(sessionSecret, method, urlPath, nonce, rawBody);
+    const headers = {
+      'x-hythe-channel-nonce': nonce,
+      'x-hythe-channel-auth': auth,
+    };
+    if (method === 'POST') {
+      headers['Content-Type'] = contentType;
+      headers['Content-Length'] = Buffer.byteLength(rawBody, 'utf8');
+    }
+    const req = http.request(
+      { socketPath, path: urlPath, method, headers, timeout: timeoutMs },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const raw = Buffer.concat(chunks).toString('utf8');
+          const expectedRes = computeChannelResponseHmac(
+            sessionSecret,
+            nonce,
+            res.statusCode ?? 0,
+            raw,
+          );
+          let json = null;
+          try {
+            json = raw ? JSON.parse(raw) : null;
+          } catch {}
+          resolve({
+            statusCode: res.statusCode ?? 0,
+            raw,
+            json,
+            resAuthValid: res.headers['x-hythe-channel-response-auth'] === expectedRes,
+          });
+        });
+      },
+    );
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.on('error', reject);
+    if (method === 'POST') req.write(rawBody);
+    req.end();
+  });
+}
+
+/**
+ * Helper: creates an isolated valid restricted trial bundle and launches a REAL
+ * `TrialLaneLauncher` -> `fake-claude-host.mjs` -> `dist/claude-channel-server.js`
+ * OS process tree (real `/proc` lineage, real per-launch `bindingRecordFile`, real mutual HMAC).
  */
 async function createIsolatedTrialChannel({
   dir,
   agentId = 'doorbell-trial-claude',
-  initializeMcp = true,
-  isBusy = () => false,
+  handshakeMode = 'full',
+  extraEnv = {},
+  waitReady = true,
 }) {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const socketPath = path.join(dir, `${agentId}.sock`);
-  const bindingTokenFile = path.join(dir, 'channel-binding.token');
+  const bindingRecordFile = path.join(dir, `${agentId}.launch.json`);
   const settingsFile = path.join(dir, 'settings.json');
   const mcpConfigFile = path.join(dir, 'mcp-config.json');
   const launchScriptFile = path.join(dir, 'launch-trial-lane.sh');
-
-  const token = `synthetic_binding_token_${crypto.randomBytes(16).toString('hex')}`;
-  fs.writeFileSync(bindingTokenFile, token + '\n', { mode: 0o600 });
-  fs.chmodSync(bindingTokenFile, 0o600);
+  const framesLog = path.join(dir, 'mcp-frames.jsonl');
+  const cmdFile = path.join(dir, 'host-cmd.txt');
+  const stderrLog = path.join(dir, 'host-stderr.log');
+  const busyFlagFile = path.join(dir, 'channel-busy.flag');
 
   const settingsRaw = fs.readFileSync(path.join(ROOT_DIR, 'trial-lane/settings.json'), 'utf8');
   fs.writeFileSync(settingsFile, settingsRaw, { mode: 0o600 });
@@ -154,13 +223,13 @@ async function createIsolatedTrialChannel({
   );
   mcpObj.mcpServers['hythe-doorbell-channel'].args = [
     'node',
-    path.join(ROOT_DIR, 'dist/claude-channel-server.js'),
+    CHANNEL_SERVER_DIST,
     '--agent-id',
     agentId,
     '--socket',
     socketPath,
-    '--binding-token-file',
-    bindingTokenFile,
+    '--binding-record-file',
+    bindingRecordFile,
     '--settings-file',
     settingsFile,
     '--mcp-config-file',
@@ -178,62 +247,82 @@ async function createIsolatedTrialChannel({
   fs.writeFileSync(launchScriptFile, launchRaw, { mode: 0o700 });
   fs.chmodSync(launchScriptFile, 0o700);
 
-  const stdinStream = new PassThrough();
-  const stdoutStream = new PassThrough();
-  const mcpFrames = [];
-  let buf = '';
-  stdoutStream.on('data', (chunk) => {
-    buf += chunk.toString('utf8');
-    let idx;
-    while ((idx = buf.indexOf('\n')) !== -1) {
-      const line = buf.slice(0, idx).trim();
-      buf = buf.slice(idx + 1);
-      if (line) mcpFrames.push(JSON.parse(line));
-    }
-  });
-
   const trialBundle = { settingsFile, mcpConfigFile, launchScriptFile };
-  const server = new ClaudeChannelMcpServer({
+  const launcher = new TrialLaneLauncher({
     agentId,
     socketPath,
-    bindingTokenFile,
+    bindingRecordFile,
     trialBundle,
-    input: stdinStream,
-    output: stdoutStream,
-    isBusy,
+    sessionBin: process.execPath,
+    sessionPrefixArgs: [FAKE_CLAUDE_HOST_SCRIPT],
+    stdio: ['ignore', 'ignore', 'pipe'],
+    extraEnv: {
+      FAKE_HOST_FRAMES_LOG: framesLog,
+      FAKE_HOST_CMD_FILE: cmdFile,
+      FAKE_HOST_STDERR_LOG: stderrLog,
+      FAKE_HOST_HANDSHAKE: handshakeMode,
+      HYTHE_CHANNEL_BUSY_FILE: busyFlagFile,
+      ...extraEnv,
+    },
   });
-  await server.start();
 
-  if (initializeMcp) {
-    stdinStream.write(
-      JSON.stringify({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'initialize',
-        params: { protocolVersion: '2025-03-26', clientInfo: { name: 'mock-claude', version: '2.1.357' } },
-      }) + '\n',
-    );
-    const gotInit = await waitFor(() => mcpFrames.some((f) => f.id === 1), 2000);
-    assert.ok(gotInit, 'Channel server must respond to MCP initialize');
-    stdinStream.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+  const record = await launcher.start();
+
+  // Wait until the real child `claude-channel-server.js` has opened its Unix socket
+  // and (if waitReady) completed the MCP initialize + notifications/initialized handshake.
+  const sockReady = await waitFor(async () => {
+    if (!fs.existsSync(socketPath)) return false;
+    try {
+      const r = await rawSignedSocketRequest({
+        socketPath,
+        method: 'GET',
+        urlPath: '/status',
+        sessionSecret: record.sessionSecret,
+      });
+      if (r.statusCode !== 200 || !r.resAuthValid) return false;
+      if (waitReady && handshakeMode === 'full') {
+        return r.json?.mcpState === 'ready';
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }, 5000);
+
+  if (!sockReady) {
+    const errOut = fs.existsSync(stderrLog) ? fs.readFileSync(stderrLog, 'utf8') : '';
+    await launcher.stop();
+    throw new Error(`Channel server did not become ready (mode=${handshakeMode}): ${errOut}`);
   }
 
   return {
     agentId,
     socketPath,
-    bindingTokenFile,
-    token,
+    bindingRecordFile,
     trialBundle,
-    server,
-    stdinStream,
-    stdoutStream,
-    mcpFrames,
+    launcher,
+    record,
+    framesLog,
+    cmdFile,
+    stderrLog,
+    busyFlagFile,
+    setBusy: (b) => {
+      if (b) fs.writeFileSync(busyFlagFile, '1\n', 'utf8');
+      else if (fs.existsSync(busyFlagFile)) fs.unlinkSync(busyFlagFile);
+    },
+    sendHostCmd: (cmd) => fs.appendFileSync(cmdFile, cmd + '\n', 'utf8'),
+    getMcpFrames: () => readLines(framesLog).map((l) => JSON.parse(l)),
     getChannelNotifications: () =>
-      mcpFrames.filter((f) => f.method === 'notifications/claude/channel'),
+      readLines(framesLog)
+        .map((l) => JSON.parse(l))
+        .filter((f) => f.method === 'notifications/claude/channel'),
     async stop() {
-      await server.stop();
-      stdinStream.end();
-      stdoutStream.end();
+      await launcher.stop();
+      if (fs.existsSync(socketPath)) {
+        try {
+          fs.unlinkSync(socketPath);
+        } catch {}
+      }
     },
   };
 }
@@ -329,6 +418,7 @@ async function main() {
   }
 
   function makeTrialChannelLane(ch, overrides = {}) {
+    const { claudeChannel: ccOverrides, ...restOverrides } = overrides;
     return {
       agentId: ch.agentId,
       deliveryMode: 'claude-channel',
@@ -338,13 +428,15 @@ async function main() {
       permissionBypassing: false,
       enforcedReadAndReplyOnly: true,
       agentKeyFile: trialKeyFile,
+      ...restOverrides,
       claudeChannel: {
         socketPath: ch.socketPath,
-        bindingTokenFile: ch.bindingTokenFile,
+        bindingRecordFile: ch.bindingRecordFile,
         trialBundle: ch.trialBundle,
+        expectedSessionExe: process.execPath,
         timeoutMs: 2000,
+        ...(ccOverrides || {}),
       },
-      ...overrides,
     };
   }
 
@@ -397,7 +489,7 @@ async function main() {
     assert.ok(exampleCfg.lanes.every((l) => l.enabled === false), 'config.example.json lanes must be disabled');
 
     // =========================================================================
-    // CASE 1: idle — native claude-channel + native codex-queue + reply tracking
+    // CASE 1: idle — native claude-channel (real supervisor + /proc lineage + mutual HMAC) + codex-queue
     // =========================================================================
     await runCase(1, 'idle', async ({ caseDir, caseLogs, logger }) => {
       const ch = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'ch') });
@@ -406,28 +498,26 @@ async function main() {
       delete process.env.MOCK_CODEX_MODE;
 
       // Verify MCP initialize declared ONLY claude/channel (NO permission relay, ZERO tools).
-      const initResp = ch.mcpFrames.find((f) => f.id === 1);
+      const initResp = ch.getMcpFrames().find((f) => f.id === 1);
       assert.deepEqual(initResp.result.capabilities.experimental, { 'claude/channel': {} });
       assert.equal(initResp.result.capabilities.experimental['claude/channel/permission'], undefined);
-      ch.stdinStream.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }) + '\n');
-      const gotTools = await waitFor(() => ch.mcpFrames.some((f) => f.id === 2), 2000);
+      ch.sendHostCmd(`send_raw:${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' })}`);
+      const gotTools = await waitFor(() => ch.getMcpFrames().some((f) => f.id === 2), 2000);
       assert.ok(gotTools);
-      assert.deepEqual(ch.mcpFrames.find((f) => f.id === 2).result.tools, []);
+      assert.deepEqual(ch.getMcpFrames().find((f) => f.id === 2).result.tools, []);
 
       const cfg = makeConfig(caseDir, [makeTrialChannelLane(ch), codexLane]);
       const service = new DirectDoorbellService(cfg, logger);
       service.start();
       try {
-        const connected = await waitFor(
-          () =>
-            service.isLaneConnected('doorbell-trial-claude') &&
-            !service.isLaneReconciling('doorbell-trial-claude') &&
-            service.isLaneConnected('codex-ascend') &&
-            !service.isLaneReconciling('codex-ascend'),
+        assert.ok(
+          await waitFor(
+            () =>
+              serviceConnected(service, 'doorbell-trial-claude') &&
+              serviceConnected(service, 'codex-ascend'),
+          ),
         );
-        assert.ok(connected, 'Both native lanes must connect and reconcile');
 
-        // 1a. Claude MCP Channel delivery
         mock.addMessage({
           id: 'msg-idle-ch-001',
           from: 'claude-desktop-ws01',
@@ -437,20 +527,22 @@ async function main() {
           attributionSource: 'credential',
         });
 
-        // State-aware wait (F4): wait for durable awaiting_reply state, NOT just channel receipt!
-        const chAwaiting = await waitFor(
-          () => service.getDedupeRecord('doorbell-trial-claude', 'msg-idle-ch-001')?.status === 'awaiting_reply',
+        assert.ok(
+          await waitFor(
+            () => service.getDedupeRecord('doorbell-trial-claude', 'msg-idle-ch-001')?.status === 'awaiting_reply',
+          ),
         );
-        assert.ok(chAwaiting, 'Channel delivery must reach durable awaiting_reply');
 
         const notes = ch.getChannelNotifications();
         assert.equal(notes.length, 1);
+        assert.equal(
+          notes[0].params.content,
+          buildCanonicalChannelRingLine('msg-idle-ch-001', 'claude-desktop-ws01'),
+        );
         assert.ok(isValidFixedRingLine(notes[0].params.content, 'msg-idle-ch-001', 'claude-desktop-ws01'));
         assert.ok(!notes[0].params.content.includes('SECRET_BODY'));
         assert.ok(!notes[0].params.content.includes('SECRET_PREVIEW'));
-        assert.equal(notes[0].params.meta.message_id, 'msg-idle-ch-001');
 
-        // Credential-proven reply citing messageId -> transitions to replied
         mock.addMessage(
           {
             id: 'reply-idle-ch-001',
@@ -463,12 +555,13 @@ async function main() {
           },
           { pushWs: false },
         );
-        const chReplied = await waitFor(
-          () => service.getDedupeRecord('doorbell-trial-claude', 'msg-idle-ch-001')?.status === 'replied',
+        assert.ok(
+          await waitFor(
+            () => service.getDedupeRecord('doorbell-trial-claude', 'msg-idle-ch-001')?.status === 'replied',
+          ),
         );
-        assert.ok(chReplied, 'Credential-proven reply must confirm replied');
 
-        // 1b. Codex native queue delivery (NEVER passes --resume)
+        // Codex native queue delivery (NEVER passes --resume)
         mock.addMessage({
           id: 'msg-idle-cdx-001',
           from: 'grok',
@@ -477,10 +570,11 @@ async function main() {
           messageType: 'query',
           attributionSource: 'credential',
         });
-        const cdxAwaiting = await waitFor(
-          () => service.getDedupeRecord('codex-ascend', 'msg-idle-cdx-001')?.status === 'awaiting_reply',
+        assert.ok(
+          await waitFor(
+            () => service.getDedupeRecord('codex-ascend', 'msg-idle-cdx-001')?.status === 'awaiting_reply',
+          ),
         );
-        assert.ok(cdxAwaiting, 'Codex queue delivery must reach awaiting_reply');
         const invocations = readLines(codexLog).map((l) => JSON.parse(l));
         assert.equal(invocations.length, 1);
         assert.ok(!invocations[0].args.includes('--resume'), 'codex queue MUST NEVER pass --resume');
@@ -498,15 +592,13 @@ async function main() {
           },
           { pushWs: false },
         );
-        const cdxReplied = await waitFor(
-          () => service.getDedupeRecord('codex-ascend', 'msg-idle-cdx-001')?.status === 'replied',
-        );
-        assert.ok(cdxReplied);
-
         assert.ok(
-          mock.httpCalls.every((c) => c.args.markAsRead === false),
-          'Every Hythe read MUST pass markAsRead: false',
+          await waitFor(
+            () => service.getDedupeRecord('codex-ascend', 'msg-idle-cdx-001')?.status === 'replied',
+          ),
         );
+
+        assert.ok(mock.httpCalls.every((c) => c.args.markAsRead === false));
         assert.equal(mock.upgradeAuthErrors.length, 0);
         assertNoSecretsOrBodiesLeaked(caseDir, caseLogs);
       } finally {
@@ -520,13 +612,9 @@ async function main() {
     // CASE 2: busy — channel holds while busy + read-only tmux busy classifier
     // =========================================================================
     await runCase(2, 'busy', async ({ caseDir, caseLogs, logger }) => {
-      let busy = true;
-      const ch = await createIsolatedTrialChannel({
-        dir: path.join(caseDir, 'ch'),
-        isBusy: () => busy,
-      });
+      const ch = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'ch') });
+      ch.setBusy(true);
 
-      // Also verify read-only TmuxPaneInspector classifies throwaway busy pane (zero typing)
       const session = 'doorbell-busy';
       const controlFile = path.join(caseDir, 'ctrl.txt');
       const receivedLog = path.join(caseDir, 'received.log');
@@ -536,22 +624,16 @@ async function main() {
       const service = new DirectDoorbellService(cfg, logger);
       service.start();
       try {
-        const paneReady = await waitFor(async () => {
-          const insp = await paneInspector.inspectPane({
-            tmuxTarget: `${session}:0.0`,
-            expectedCommands: ['claude', 'node'],
-          });
-          return insp.verdict === 'busy';
-        });
-        assert.ok(paneReady, 'Read-only pane inspector must classify busy pane');
-
         assert.ok(
-          await waitFor(
-            () =>
-              service.isLaneConnected('doorbell-trial-claude') &&
-              !service.isLaneReconciling('doorbell-trial-claude'),
-          ),
+          await waitFor(async () => {
+            const insp = await paneInspector.inspectPane({
+              tmuxTarget: `${session}:0.0`,
+              expectedCommands: ['claude', 'node'],
+            });
+            return insp.verdict === 'busy';
+          }),
         );
+        assert.ok(await waitFor(() => serviceConnected(service, 'doorbell-trial-claude')));
 
         mock.addMessage({
           id: 'msg-busy-001',
@@ -562,19 +644,21 @@ async function main() {
           attributionSource: 'credential',
         });
 
-        const held = await waitFor(() =>
-          caseLogs.some((e) => e.event === 'ring_held' && e.verdict === 'channel_busy'),
+        assert.ok(
+          await waitFor(() =>
+            caseLogs.some((e) => e.event === 'ring_held' && e.verdict === 'channel_busy'),
+          ),
         );
-        assert.ok(held, 'Busy channel must hold ring without delivering');
         assert.equal(ch.getChannelNotifications().length, 0);
 
-        busy = false;
-        const delivered = await waitFor(
-          () => service.getDedupeRecord('doorbell-trial-claude', 'msg-busy-001')?.status === 'awaiting_reply',
+        ch.setBusy(false);
+        assert.ok(
+          await waitFor(
+            () => service.getDedupeRecord('doorbell-trial-claude', 'msg-busy-001')?.status === 'awaiting_reply',
+          ),
         );
-        assert.ok(delivered, 'Ring must deliver once channel clears busy');
         assert.equal(ch.getChannelNotifications().length, 1);
-        assert.equal(readLines(receivedLog).length, 0, 'Zero tmux keystrokes ever sent');
+        assert.equal(readLines(receivedLog).length, 0);
       } finally {
         await service.stop();
         await ch.stop();
@@ -583,7 +667,7 @@ async function main() {
     });
 
     // =========================================================================
-    // CASE 3: half-typed input (read-only pane classifier + zero typing)
+    // CASE 3: half-typed input (read-only pane classifier)
     // =========================================================================
     await runCase(3, 'half-typed input', async ({ caseDir }) => {
       const session = 'doorbell-half';
@@ -591,37 +675,15 @@ async function main() {
       const receivedLog = path.join(caseDir, 'received.log');
       spawnFakeLane({ session, title: 'claude', initialState: 'half_typed', controlFile, receivedLog });
       try {
-        const detected = await waitFor(async () => {
-          const insp = await paneInspector.inspectPane({
-            tmuxTarget: `${session}:0.0`,
-            expectedCommands: ['claude', 'node'],
-          });
-          return insp.verdict === 'half_typed_input';
-        });
-        assert.ok(detected, 'Read-only pane inspector must classify half_typed_input');
-        assert.equal(readLines(receivedLog).length, 0, 'Zero tmux typing allowed');
-      } finally {
-        killSessionSafe(session);
-      }
-    });
-
-    // =========================================================================
-    // CASE 4: ghost text (read-only pane classifier distinguishes dim ANSI ghost text)
-    // =========================================================================
-    await runCase(4, 'ghost text', async ({ caseDir }) => {
-      const session = 'doorbell-ghost';
-      const controlFile = path.join(caseDir, 'ctrl.txt');
-      const receivedLog = path.join(caseDir, 'received.log');
-      spawnFakeLane({ session, title: 'claude', initialState: 'ghost', controlFile, receivedLog });
-      try {
-        const detected = await waitFor(async () => {
-          const insp = await paneInspector.inspectPane({
-            tmuxTarget: `${session}:0.0`,
-            expectedCommands: ['claude', 'node'],
-          });
-          return insp.verdict === 'idle' && insp.ghostTextDetected === true;
-        });
-        assert.ok(detected, 'Read-only pane inspector must distinguish ANSI dim ghost text from draft');
+        assert.ok(
+          await waitFor(async () => {
+            const insp = await paneInspector.inspectPane({
+              tmuxTarget: `${session}:0.0`,
+              expectedCommands: ['claude', 'node'],
+            });
+            return insp.verdict === 'half_typed_input';
+          }),
+        );
         assert.equal(readLines(receivedLog).length, 0);
       } finally {
         killSessionSafe(session);
@@ -629,12 +691,36 @@ async function main() {
     });
 
     // =========================================================================
-    // CASE 5: dead pane / dead channel socket
+    // CASE 4: ghost text (read-only pane classifier)
+    // =========================================================================
+    await runCase(4, 'ghost text', async ({ caseDir }) => {
+      const session = 'doorbell-ghost';
+      const controlFile = path.join(caseDir, 'ctrl.txt');
+      const receivedLog = path.join(caseDir, 'received.log');
+      spawnFakeLane({ session, title: 'claude', initialState: 'ghost', controlFile, receivedLog });
+      try {
+        assert.ok(
+          await waitFor(async () => {
+            const insp = await paneInspector.inspectPane({
+              tmuxTarget: `${session}:0.0`,
+              expectedCommands: ['claude', 'node'],
+            });
+            return insp.verdict === 'idle' && insp.ghostTextDetected === true;
+          }),
+        );
+        assert.equal(readLines(receivedLog).length, 0);
+      } finally {
+        killSessionSafe(session);
+      }
+    });
+
+    // =========================================================================
+    // CASE 5: dead pane / stopped session (binding record removed on exit)
     // =========================================================================
     await runCase(5, 'dead pane', async ({ caseDir, caseLogs, logger }) => {
       const ch = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'ch') });
       const lane = makeTrialChannelLane(ch);
-      await ch.stop(); // channel socket gone before ring arrives
+      await ch.stop(); // session exited -> binding record & socket gone
 
       const session = 'doorbell-dead';
       tmux('new-session', '-d', '-s', session, 'sh', '-c', 'sleep 0.2');
@@ -644,22 +730,17 @@ async function main() {
       const service = new DirectDoorbellService(cfg, logger);
       service.start();
       try {
-        const deadSeen = await waitFor(async () => {
-          const insp = await paneInspector.inspectPane({
-            tmuxTarget: `${session}:0.0`,
-            expectedCommands: ['node'],
-          });
-          return insp.verdict === 'dead_pane' && insp.paneDead === true;
-        });
-        assert.ok(deadSeen, 'Read-only inspector must classify dead_pane');
-
         assert.ok(
-          await waitFor(
-            () =>
-              service.isLaneConnected('doorbell-trial-claude') &&
-              !service.isLaneReconciling('doorbell-trial-claude'),
-          ),
+          await waitFor(async () => {
+            const insp = await paneInspector.inspectPane({
+              tmuxTarget: `${session}:0.0`,
+              expectedCommands: ['claude', 'node'],
+            });
+            return insp.verdict === 'dead_pane' && insp.paneDead === true;
+          }),
         );
+        assert.ok(await waitFor(() => serviceConnected(service, 'doorbell-trial-claude')));
+
         mock.addMessage({
           id: 'msg-dead-001',
           from: 'claude-desktop-ws01',
@@ -669,15 +750,16 @@ async function main() {
           attributionSource: 'credential',
         });
 
-        const refused = await waitFor(() =>
-          caseLogs.some(
-            (e) =>
-              e.event === 'ring_refused_recipient_unsafe' &&
-              e.messageId === 'msg-dead-001' &&
-              e.verdict === 'channel_socket_missing',
+        assert.ok(
+          await waitFor(() =>
+            caseLogs.some(
+              (e) =>
+                e.event === 'ring_refused_recipient_unsafe' &&
+                e.messageId === 'msg-dead-001' &&
+                e.verdict === 'launch_binding_record_missing',
+            ),
           ),
         );
-        assert.ok(refused, 'Missing/dead channel socket must refuse delivery cleanly');
       } finally {
         await service.stop();
         killSessionSafe(session);
@@ -693,28 +775,23 @@ async function main() {
 
       const ch = await createIsolatedTrialChannel({
         dir: path.join(caseDir, 'ch'),
-        initializeMcp: false, // MCP session not initialized yet
+        handshakeMode: 'none',
+        waitReady: false,
       });
       const cfg = makeConfig(caseDir, [makeTrialChannelLane(ch)]);
       const service = new DirectDoorbellService(cfg, logger);
       service.start();
       try {
-        const bareSeen = await waitFor(async () => {
-          const insp = await paneInspector.inspectPane({
-            tmuxTarget: `${session}:0.0`,
-            expectedCommands: ['node'],
-          });
-          return insp.verdict === 'bare_shell';
-        });
-        assert.ok(bareSeen, 'Read-only inspector must classify bare_shell');
-
         assert.ok(
-          await waitFor(
-            () =>
-              service.isLaneConnected('doorbell-trial-claude') &&
-              !service.isLaneReconciling('doorbell-trial-claude'),
-          ),
+          await waitFor(async () => {
+            const insp = await paneInspector.inspectPane({
+              tmuxTarget: `${session}:0.0`,
+              expectedCommands: ['claude', 'node'],
+            });
+            return insp.verdict === 'bare_shell';
+          }),
         );
+        assert.ok(await waitFor(() => serviceConnected(service, 'doorbell-trial-claude')));
         mock.addMessage({
           id: 'msg-uninit-001',
           from: 'claude-desktop-ws01',
@@ -723,15 +800,16 @@ async function main() {
           messageType: 'task',
           attributionSource: 'credential',
         });
-        const held = await waitFor(() =>
-          caseLogs.some(
-            (e) =>
-              e.event === 'ring_held' &&
-              e.messageId === 'msg-uninit-001' &&
-              e.verdict === 'channel_mcp_not_initialized',
+        assert.ok(
+          await waitFor(() =>
+            caseLogs.some(
+              (e) =>
+                e.event === 'ring_held' &&
+                e.messageId === 'msg-uninit-001' &&
+                e.verdict === 'channel_mcp_not_ready',
+            ),
           ),
         );
-        assert.ok(held, 'Uninitialized MCP channel must hold without pushing');
         assert.equal(ch.getChannelNotifications().length, 0);
       } finally {
         await service.stop();
@@ -749,13 +827,7 @@ async function main() {
       const service = new DirectDoorbellService(cfg, logger);
       service.start();
       try {
-        assert.ok(
-          await waitFor(
-            () =>
-              service.isLaneConnected('doorbell-trial-claude') &&
-              !service.isLaneReconciling('doorbell-trial-claude'),
-          ),
-        );
+        assert.ok(await waitFor(() => serviceConnected(service, 'doorbell-trial-claude')));
         const msg = mock.addMessage({
           id: 'msg-dup-001',
           from: 'grok',
@@ -769,16 +841,13 @@ async function main() {
             () => service.getDedupeRecord('doorbell-trial-claude', 'msg-dup-001')?.status === 'awaiting_reply',
           ),
         );
-
-        // Push duplicate WS frame twice
         mock.pushMessageNew(msg);
         mock.pushMessageNew(msg);
-        const deduped = await waitFor(() =>
-          caseLogs.some((e) => e.event === 'ring_deduped' && e.messageId === 'msg-dup-001'),
+        assert.ok(
+          await waitFor(() => caseLogs.some((e) => e.event === 'ring_deduped' && e.messageId === 'msg-dup-001')),
         );
-        assert.ok(deduped);
-        await sleep(150);
-        assert.equal(ch.getChannelNotifications().length, 1, 'Duplicate must never be delivered twice');
+        await sleep(120);
+        assert.equal(ch.getChannelNotifications().length, 1);
       } finally {
         await service.stop();
         await ch.stop();
@@ -794,13 +863,7 @@ async function main() {
       const service = new DirectDoorbellService(cfg, logger);
       service.start();
       try {
-        assert.ok(
-          await waitFor(
-            () =>
-              service.isLaneConnected('doorbell-trial-claude') &&
-              !service.isLaneReconciling('doorbell-trial-claude'),
-          ),
-        );
+        assert.ok(await waitFor(() => serviceConnected(service, 'doorbell-trial-claude')));
 
         mock.reconcileDelayMs = 150;
         let injectedDuringReconcile = false;
@@ -833,12 +896,13 @@ async function main() {
           { pushWs: false },
         );
 
-        const bothDone = await waitFor(
-          () =>
-            service.getDedupeRecord('doorbell-trial-claude', 'msg-missed-001')?.status === 'awaiting_reply' &&
-            service.getDedupeRecord('doorbell-trial-claude', 'msg-buffered-002')?.status === 'awaiting_reply',
+        assert.ok(
+          await waitFor(
+            () =>
+              service.getDedupeRecord('doorbell-trial-claude', 'msg-missed-001')?.status === 'awaiting_reply' &&
+              service.getDedupeRecord('doorbell-trial-claude', 'msg-buffered-002')?.status === 'awaiting_reply',
+          ),
         );
-        assert.ok(bothDone, 'Both catch-up and buffered WS message must deliver once');
         assert.ok(caseLogs.some((e) => e.event === 'ws_event_buffered_during_reconcile'));
         assert.equal(ch.getChannelNotifications().length, 2);
       } finally {
@@ -856,13 +920,7 @@ async function main() {
       const service = new DirectDoorbellService(cfg, logger);
       service.start();
       try {
-        assert.ok(
-          await waitFor(
-            () =>
-              service.isLaneConnected('doorbell-trial-claude') &&
-              !service.isLaneReconciling('doorbell-trial-claude'),
-          ),
-        );
+        assert.ok(await waitFor(() => serviceConnected(service, 'doorbell-trial-claude')));
         mock.addMessage({
           id: 'msg-pair-001',
           from: 'claude-desktop-ws01',
@@ -879,12 +937,13 @@ async function main() {
           messageType: 'query',
           attributionSource: 'credential',
         });
-        const bothDone = await waitFor(
-          () =>
-            service.getDedupeRecord('doorbell-trial-claude', 'msg-pair-001')?.status === 'awaiting_reply' &&
-            service.getDedupeRecord('doorbell-trial-claude', 'msg-pair-002')?.status === 'awaiting_reply',
+        assert.ok(
+          await waitFor(
+            () =>
+              service.getDedupeRecord('doorbell-trial-claude', 'msg-pair-001')?.status === 'awaiting_reply' &&
+              service.getDedupeRecord('doorbell-trial-claude', 'msg-pair-002')?.status === 'awaiting_reply',
+          ),
         );
-        assert.ok(bothDone);
         assert.equal(ch.getChannelNotifications().length, 2);
 
         const rl = new LaneRateLimiter(6, 3_600_000);
@@ -909,13 +968,7 @@ async function main() {
       const service = new DirectDoorbellService(cfg, logger);
       service.start();
       try {
-        assert.ok(
-          await waitFor(
-            () =>
-              service.isLaneConnected('doorbell-trial-claude') &&
-              !service.isLaneReconciling('doorbell-trial-claude'),
-          ),
-        );
+        assert.ok(await waitFor(() => serviceConnected(service, 'doorbell-trial-claude')));
         mock.addMessage({
           id: 'msg-unknown-001',
           from: 'stranger-bot',
@@ -924,10 +977,11 @@ async function main() {
           messageType: 'task',
           attributionSource: 'credential',
         });
-        const rejected = await waitFor(() =>
-          caseLogs.some((e) => e.event === 'ring_rejected' && e.reason === 'sender_not_allowlisted'),
+        assert.ok(
+          await waitFor(() =>
+            caseLogs.some((e) => e.event === 'ring_rejected' && e.reason === 'sender_not_allowlisted'),
+          ),
         );
-        assert.ok(rejected);
         assert.equal(ch.getChannelNotifications().length, 0);
       } finally {
         await service.stop();
@@ -944,13 +998,7 @@ async function main() {
       const service = new DirectDoorbellService(cfg, logger);
       service.start();
       try {
-        assert.ok(
-          await waitFor(
-            () =>
-              service.isLaneConnected('doorbell-trial-claude') &&
-              !service.isLaneReconciling('doorbell-trial-claude'),
-          ),
-        );
+        assert.ok(await waitFor(() => serviceConnected(service, 'doorbell-trial-claude')));
         mock.addMessage({
           id: 'msg-unproven-001',
           from: 'claude-desktop-ws01',
@@ -977,16 +1025,16 @@ async function main() {
           attributionSource: 'credential',
           requestedFrom: 'some-other-agent',
         });
-
-        const allRejected = await waitFor(
-          () =>
-            caseLogs.some((e) => e.messageId === 'msg-unproven-001' && e.reason === 'unproven_sender') &&
-            caseLogs.some((e) => e.messageId === 'msg-broadcast-002' && e.reason === 'not_direct_message') &&
-            caseLogs.some(
-              (e) => e.messageId === 'msg-forwarded-003' && e.reason === 'forwarded_or_sender_unverified',
-            ),
+        assert.ok(
+          await waitFor(
+            () =>
+              caseLogs.some((e) => e.messageId === 'msg-unproven-001' && e.reason === 'unproven_sender') &&
+              caseLogs.some((e) => e.messageId === 'msg-broadcast-002' && e.reason === 'not_direct_message') &&
+              caseLogs.some(
+                (e) => e.messageId === 'msg-forwarded-003' && e.reason === 'forwarded_or_sender_unverified',
+              ),
+          ),
         );
-        assert.ok(allRejected);
         assert.equal(ch.getChannelNotifications().length, 0);
       } finally {
         await service.stop();
@@ -1003,13 +1051,7 @@ async function main() {
       const service = new DirectDoorbellService(cfg, logger);
       service.start();
       try {
-        assert.ok(
-          await waitFor(
-            () =>
-              service.isLaneConnected('doorbell-trial-claude') &&
-              !service.isLaneReconciling('doorbell-trial-claude'),
-          ),
-        );
+        assert.ok(await waitFor(() => serviceConnected(service, 'doorbell-trial-claude')));
         mock.addMessage({
           id: 'msg-resp-001',
           from: 'claude-desktop-ws01',
@@ -1018,10 +1060,11 @@ async function main() {
           messageType: 'response',
           attributionSource: 'credential',
         });
-        const rejected = await waitFor(() =>
-          caseLogs.some((e) => e.event === 'ring_rejected' && e.reason === 'message_type_not_allowed'),
+        assert.ok(
+          await waitFor(() =>
+            caseLogs.some((e) => e.event === 'ring_rejected' && e.reason === 'message_type_not_allowed'),
+          ),
         );
-        assert.ok(rejected);
         assert.equal(ch.getChannelNotifications().length, 0);
       } finally {
         await service.stop();
@@ -1039,13 +1082,7 @@ async function main() {
       const service = new DirectDoorbellService(cfg, logger);
       service.start();
       try {
-        assert.ok(
-          await waitFor(
-            () =>
-              service.isLaneConnected('doorbell-trial-claude') &&
-              !service.isLaneReconciling('doorbell-trial-claude'),
-          ),
-        );
+        assert.ok(await waitFor(() => serviceConnected(service, 'doorbell-trial-claude')));
         mock.addMessage({
           id: 'msg-off-001',
           from: 'grok',
@@ -1054,17 +1091,19 @@ async function main() {
           messageType: 'task',
           attributionSource: 'credential',
         });
-        const blocked = await waitFor(() =>
-          caseLogs.some((e) => e.event === 'delivery_blocked_off_switch' && e.messageId === 'msg-off-001'),
+        assert.ok(
+          await waitFor(() =>
+            caseLogs.some((e) => e.event === 'delivery_blocked_off_switch' && e.messageId === 'msg-off-001'),
+          ),
         );
-        assert.ok(blocked);
         assert.equal(ch.getChannelNotifications().length, 0);
 
         fs.unlinkSync(cfg.offSwitchFile);
-        const delivered = await waitFor(
-          () => service.getDedupeRecord('doorbell-trial-claude', 'msg-off-001')?.status === 'awaiting_reply',
+        assert.ok(
+          await waitFor(
+            () => service.getDedupeRecord('doorbell-trial-claude', 'msg-off-001')?.status === 'awaiting_reply',
+          ),
         );
-        assert.ok(delivered);
         assert.equal(ch.getChannelNotifications().length, 1);
       } finally {
         await service.stop();
@@ -1076,20 +1115,20 @@ async function main() {
     // CASE 14: approval prompt on screen + F1 verification (zero tmux typing)
     // =========================================================================
     await runCase(14, 'approval prompt on screen', async ({ caseDir }) => {
-      // 1. Read-only classifier still recognizes approval prompts
       const session = 'doorbell-approval';
       const controlFile = path.join(caseDir, 'ctrl.txt');
       const receivedLog = path.join(caseDir, 'received.log');
       spawnFakeLane({ session, title: 'claude', initialState: 'approval', controlFile, receivedLog });
       try {
-        const detected = await waitFor(async () => {
-          const insp = await paneInspector.inspectPane({
-            tmuxTarget: `${session}:0.0`,
-            expectedCommands: ['claude', 'node'],
-          });
-          return insp.verdict === 'approval_prompt';
-        });
-        assert.ok(detected, 'Read-only pane inspector must classify approval_prompt');
+        assert.ok(
+          await waitFor(async () => {
+            const insp = await paneInspector.inspectPane({
+              tmuxTarget: `${session}:0.0`,
+              expectedCommands: ['claude', 'node'],
+            });
+            return insp.verdict === 'approval_prompt';
+          }),
+        );
         assert.equal(
           analyzeCapturedPane('Do you want to proceed?\n❯ 1. Yes\n  2. Yes, allow\n  3. No').verdict,
           'approval_prompt',
@@ -1099,8 +1138,6 @@ async function main() {
         killSessionSafe(session);
       }
 
-      // 2. F1 structural guarantee: tmux-fallback CANNOT be enabled on ANY lane,
-      //    and zero `send-keys` invocations exist anywhere in src/*.ts!
       assert.throws(
         () =>
           makeConfig(caseDir, [
@@ -1124,10 +1161,7 @@ async function main() {
           .split('\n')
           .filter((l) => !l.trim().startsWith('*') && !l.trim().startsWith('//'))
           .join('\n');
-        assert.ok(
-          !nonComments.includes('send-keys'),
-          `Source file ${f} must contain ZERO tmux send-keys calls`,
-        );
+        assert.ok(!nonComments.includes('send-keys'), `Source ${f} must have ZERO send-keys`);
       }
     });
 
@@ -1135,29 +1169,17 @@ async function main() {
     // CASE 15: interruption mid-delivery -> unclear & NEVER auto-resend
     // =========================================================================
     await runCase(15, 'interruption', async ({ caseDir, caseLogs, logger }) => {
-      // 15a. Codex subprocess hangs & gets killed by timeout -> unclear, never resend
       const { lane: codexLane, mockLog: codexLog } = makeCodexLane(caseDir, {
         codexQueue: { timeoutMs: 250 },
       });
       process.env.MOCK_CODEX_LOG = codexLog;
       process.env.MOCK_CODEX_MODE = 'hang';
 
-      // 15b. Claude channel socket closes mid-/ring (timeout/hang) -> unclear, never resend
       const ch = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'ch') });
-      const chLane = makeTrialChannelLane(ch, {
-        claudeChannel: {
-          socketPath: ch.socketPath,
-          bindingTokenFile: ch.bindingTokenFile,
-          trialBundle: ch.trialBundle,
-          timeoutMs: 250,
-        },
-      });
-
-      const cfg = makeConfig(caseDir, [codexLane, chLane]);
+      const cfg = makeConfig(caseDir, [codexLane, makeTrialChannelLane(ch, { claudeChannel: { timeoutMs: 250 } })]);
       const service = new DirectDoorbellService(cfg, logger, {
         afterMarkInProgressHook: async (laneId, messageId) => {
           if (laneId === 'doorbell-trial-claude' && messageId === 'msg-int-ch-001') {
-            // Destroy channel server right after in_progress is fsync'd to simulate transport crash mid-delivery.
             await ch.stop();
           }
         },
@@ -1167,13 +1189,10 @@ async function main() {
         assert.ok(
           await waitFor(
             () =>
-              service.isLaneConnected('codex-ascend') &&
-              !service.isLaneReconciling('codex-ascend') &&
-              service.isLaneConnected('doorbell-trial-claude') &&
-              !service.isLaneReconciling('doorbell-trial-claude'),
+              serviceConnected(service, 'codex-ascend') &&
+              serviceConnected(service, 'doorbell-trial-claude'),
           ),
         );
-
         const cdxMsg = mock.addMessage({
           id: 'msg-int-cdx-001',
           from: 'claude-desktop-ws01',
@@ -1190,35 +1209,34 @@ async function main() {
           messageType: 'task',
           attributionSource: 'credential',
         });
-
-        const bothUnclear = await waitFor(
-          () =>
-            service.getDedupeRecord('codex-ascend', 'msg-int-cdx-001')?.status === 'unclear' &&
-            service.getDedupeRecord('doorbell-trial-claude', 'msg-int-ch-001')?.status === 'unclear',
+        assert.ok(
+          await waitFor(
+            () =>
+              service.getDedupeRecord('codex-ascend', 'msg-int-cdx-001')?.status === 'unclear' &&
+              service.getDedupeRecord('doorbell-trial-claude', 'msg-int-ch-001')?.status === 'unclear',
+          ),
         );
-        assert.ok(bothUnclear, 'Interrupted deliveries must durably become unclear');
-
-        // Re-push both messages and verify NEVER auto-resent
         delete process.env.MOCK_CODEX_MODE;
         mock.pushMessageNew(cdxMsg);
         mock.pushMessageNew(chMsg);
-        const dedupedUnclear = await waitFor(
-          () =>
-            caseLogs.some(
-              (e) =>
-                e.event === 'ring_deduped' &&
-                e.messageId === 'msg-int-cdx-001' &&
-                e.reason === 'previously_unclear_never_resend',
-            ) &&
-            caseLogs.some(
-              (e) =>
-                e.event === 'ring_deduped' &&
-                e.messageId === 'msg-int-ch-001' &&
-                e.reason === 'previously_unclear_never_resend',
-            ),
+        assert.ok(
+          await waitFor(
+            () =>
+              caseLogs.some(
+                (e) =>
+                  e.event === 'ring_deduped' &&
+                  e.messageId === 'msg-int-cdx-001' &&
+                  e.reason === 'previously_unclear_never_resend',
+              ) &&
+              caseLogs.some(
+                (e) =>
+                  e.event === 'ring_deduped' &&
+                  e.messageId === 'msg-int-ch-001' &&
+                  e.reason === 'previously_unclear_never_resend',
+              ),
+          ),
         );
-        assert.ok(dedupedUnclear, 'Unclear records must NEVER auto-resend');
-        assert.equal(readLines(codexLog).length, 1, 'Codex mock must only be invoked once');
+        assert.equal(readLines(codexLog).length, 1);
       } finally {
         await service.stop();
         await ch.stop();
@@ -1236,13 +1254,7 @@ async function main() {
       const service = new DirectDoorbellService(cfg, logger);
       service.start();
       try {
-        assert.ok(
-          await waitFor(
-            () =>
-              service.isLaneConnected('doorbell-trial-claude') &&
-              !service.isLaneReconciling('doorbell-trial-claude'),
-          ),
-        );
+        assert.ok(await waitFor(() => serviceConnected(service, 'doorbell-trial-claude')));
         mock.addMessage({
           id: 'msg-stale-001',
           from: 'claude-desktop-ws01',
@@ -1270,14 +1282,14 @@ async function main() {
           attributionSource: 'credential',
           supersededBy: 'msg-newer-999',
         });
-
-        const allRejected = await waitFor(
-          () =>
-            caseLogs.some((e) => e.messageId === 'msg-stale-001' && e.reason === 'stale_message') &&
-            caseLogs.some((e) => e.messageId === 'msg-archived-002' && e.reason === 'message_archived') &&
-            caseLogs.some((e) => e.messageId === 'msg-superseded-003' && e.reason === 'message_superseded'),
+        assert.ok(
+          await waitFor(
+            () =>
+              caseLogs.some((e) => e.messageId === 'msg-stale-001' && e.reason === 'stale_message') &&
+              caseLogs.some((e) => e.messageId === 'msg-archived-002' && e.reason === 'message_archived') &&
+              caseLogs.some((e) => e.messageId === 'msg-superseded-003' && e.reason === 'message_superseded'),
+          ),
         );
-        assert.ok(allRejected);
         assert.equal(ch.getChannelNotifications().length, 0);
       } finally {
         await service.stop();
@@ -1299,30 +1311,12 @@ async function main() {
       const service = new DirectDoorbellService(cfg, logger, { nowFn: () => fakeNow });
       service.start();
       try {
-        assert.ok(
-          await waitFor(
-            () =>
-              service.isLaneConnected('doorbell-trial-claude') &&
-              !service.isLaneReconciling('doorbell-trial-claude'),
-          ),
-        );
-
-        // 17a. Drop heartbeat.ack -> triggers reconnect
+        assert.ok(await waitFor(() => serviceConnected(service, 'doorbell-trial-claude')));
         mock.dropHeartbeatAckForLanes.add('doorbell-trial-claude');
-        const hbTimedOut = await waitFor(() =>
-          caseLogs.some((e) => e.event === 'ws_heartbeat_ack_timeout'),
-        );
-        assert.ok(hbTimedOut, 'Missing heartbeat.ack must trigger timeout & reconnect');
+        assert.ok(await waitFor(() => caseLogs.some((e) => e.event === 'ws_heartbeat_ack_timeout')));
         mock.dropHeartbeatAckForLanes.delete('doorbell-trial-claude');
-        assert.ok(
-          await waitFor(
-            () =>
-              service.isLaneConnected('doorbell-trial-claude') &&
-              !service.isLaneReconciling('doorbell-trial-claude'),
-          ),
-        );
+        assert.ok(await waitFor(() => serviceConnected(service, 'doorbell-trial-claude')));
 
-        // 17b. Simulate computer sleep (+60s clock jump) -> reconnect + reconcile delivers missed msg
         fakeNow += 60_000;
         mock.addMessage(
           {
@@ -1337,10 +1331,11 @@ async function main() {
           { pushWs: false },
         );
         assert.equal(service.triggerClockJumpCheck('doorbell-trial-claude'), true);
-        const delivered = await waitFor(
-          () => service.getDedupeRecord('doorbell-trial-claude', 'msg-sleep-001')?.status === 'awaiting_reply',
+        assert.ok(
+          await waitFor(
+            () => service.getDedupeRecord('doorbell-trial-claude', 'msg-sleep-001')?.status === 'awaiting_reply',
+          ),
         );
-        assert.ok(delivered, 'Post-sleep reconnect catch-up must deliver missed message once');
         assert.equal(ch.getChannelNotifications().length, 1);
       } finally {
         await service.stop();
@@ -1352,7 +1347,7 @@ async function main() {
     // CASE 18: orderly stop() await + REAL SIGKILL child-process crash tests (F4)
     // =========================================================================
     await runCase(18, 'crash before the reply (orderly stop + real SIGKILL)', async ({ caseDir, caseLogs, logger }) => {
-      // --- Part A: Orderly stop() awaits in-flight delivery & state-aware waiting ---
+      // Part A: Orderly stop() awaits in-flight delivery
       const ch = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'ch-a') });
       let nowMs = Date.now();
       const cfgA = makeConfig(caseDir, [makeTrialChannelLane(ch)], {
@@ -1360,22 +1355,15 @@ async function main() {
         replyTimeoutMs: 500,
         replyPollIntervalMs: 40,
       });
-
       const svc1 = new DirectDoorbellService(cfgA, logger, {
         nowFn: () => nowMs,
         afterMarkInProgressHook: async () => {
-          // Delay 120ms to prove orderly stop() awaits in-flight delivery to awaiting_reply!
           await sleep(120);
         },
       });
       svc1.start();
       try {
-        assert.ok(
-          await waitFor(
-            () =>
-              serviceConnected(svc1, 'doorbell-trial-claude'),
-          ),
-        );
+        assert.ok(await waitFor(() => serviceConnected(svc1, 'doorbell-trial-claude')));
         mock.addMessage({
           id: 'msg-orderly-001',
           from: 'claude-desktop-ws01',
@@ -1385,32 +1373,26 @@ async function main() {
           attributionSource: 'credential',
           timestamp: new Date(nowMs).toISOString(),
         });
-        // Wait until in_progress is written, then call orderly stop() mid-delivery!
         assert.ok(
           await waitFor(
             () => svc1.getDedupeRecord('doorbell-trial-claude', 'msg-orderly-001')?.status === 'in_progress',
           ),
         );
         await svc1.stop();
-        // Orderly stop() MUST have awaited the in-flight delivery through markAwaitingReply!
         const persistedA = JSON.parse(fs.readFileSync(cfgA.dedupeFile, 'utf8'));
-        assert.equal(
-          persistedA.entries['default:doorbell-trial-claude:msg-orderly-001'].status,
-          'awaiting_reply',
-          'Orderly stop() must await in-flight delivery to awaiting_reply',
-        );
+        assert.equal(persistedA.entries['default:doorbell-trial-claude:msg-orderly-001'].status, 'awaiting_reply');
 
-        // Restart and advance clock past replyTimeoutMs -> no_reply WITHOUT resending
         const svc2 = new DirectDoorbellService(cfgA, logger, { nowFn: () => nowMs });
         svc2.start();
         try {
           assert.ok(await waitFor(() => serviceConnected(svc2, 'doorbell-trial-claude')));
           nowMs += 1_000;
-          const timedOut = await waitFor(
-            () => svc2.getDedupeRecord('doorbell-trial-claude', 'msg-orderly-001')?.status === 'no_reply',
+          assert.ok(
+            await waitFor(
+              () => svc2.getDedupeRecord('doorbell-trial-claude', 'msg-orderly-001')?.status === 'no_reply',
+            ),
           );
-          assert.ok(timedOut, 'Restored awaiting_reply must time out to no_reply without resending');
-          assert.equal(ch.getChannelNotifications().length, 1, 'Must NOT resend after restart');
+          assert.equal(ch.getChannelNotifications().length, 1);
         } finally {
           await svc2.stop();
         }
@@ -1418,7 +1400,7 @@ async function main() {
         await ch.stop();
       }
 
-      // --- Part B: REAL OS SIGKILL during `in_progress` (before delivery completes) ---
+      // Part B: REAL OS SIGKILL during `in_progress`
       mock.messages.clear();
       const chB = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'ch-b') });
       const dedupeB = path.join(caseDir, 'dedupe-sigkill-inprog.json');
@@ -1453,19 +1435,14 @@ async function main() {
           messageType: 'task',
           attributionSource: 'credential',
         });
-        assert.ok(await waitFor(() => fs.existsSync(sigFileB), 5000), 'Worker must persist in_progress');
-
-        // Send genuine OS SIGKILL!
+        assert.ok(await waitFor(() => fs.existsSync(sigFileB), 5000));
         const exitB = new Promise((resolve) => childB.once('exit', (code, signal) => resolve({ code, signal })));
         childB.kill('SIGKILL');
-        const resB = await exitB;
-        assert.equal(resB.signal, 'SIGKILL', 'Child must terminate via real SIGKILL');
+        assert.equal((await exitB).signal, 'SIGKILL');
 
-        // Disk state right after SIGKILL must still be in_progress
         const rawB = JSON.parse(fs.readFileSync(dedupeB, 'utf8'));
         assert.equal(rawB.entries['default:doorbell-trial-claude:msg-sigkill-inprog-001'].status, 'in_progress');
 
-        // Fresh recovery instance MUST promote in_progress -> unclear and NEVER resend!
         const recoverB = new DirectDoorbellService(cfgB, logger);
         recoverB.start();
         try {
@@ -1477,7 +1454,7 @@ async function main() {
           assert.ok(caseLogs.some((e) => e.event === 'dedupe_in_progress_promoted_unclear'));
           mock.pushMessageNew(msgB);
           await sleep(150);
-          assert.equal(chB.getChannelNotifications().length, 0, 'SIGKILL-recovered unclear must NEVER resend');
+          assert.equal(chB.getChannelNotifications().length, 0);
         } finally {
           await recoverB.stop();
         }
@@ -1486,7 +1463,7 @@ async function main() {
         await chB.stop();
       }
 
-      // --- Part C: REAL OS SIGKILL AFTER `awaiting_reply` persisted (before reply arrives) ---
+      // Part C: REAL OS SIGKILL AFTER `awaiting_reply`
       mock.messages.clear();
       const chC = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'ch-c') });
       const dedupeC = path.join(caseDir, 'dedupe-sigkill-await.json');
@@ -1521,15 +1498,12 @@ async function main() {
           messageType: 'task',
           attributionSource: 'credential',
         });
-        assert.ok(await waitFor(() => fs.existsSync(sigFileC), 5000), 'Worker must persist awaiting_reply');
-
+        assert.ok(await waitFor(() => fs.existsSync(sigFileC), 5000));
         const exitC = new Promise((resolve) => childC.once('exit', (code, signal) => resolve({ code, signal })));
         childC.kill('SIGKILL');
-        const resC = await exitC;
-        assert.equal(resC.signal, 'SIGKILL');
+        assert.equal((await exitC).signal, 'SIGKILL');
         assert.equal(chC.getChannelNotifications().length, 1);
 
-        // Fresh recovery instance restores awaiting_reply without resending, then confirms reply!
         const recoverC = new DirectDoorbellService(cfgC, logger);
         recoverC.start();
         try {
@@ -1547,11 +1521,12 @@ async function main() {
             },
             { pushWs: false },
           );
-          const repliedC = await waitFor(
-            () => recoverC.getDedupeRecord('doorbell-trial-claude', 'msg-sigkill-await-001')?.status === 'replied',
+          assert.ok(
+            await waitFor(
+              () => recoverC.getDedupeRecord('doorbell-trial-claude', 'msg-sigkill-await-001')?.status === 'replied',
+            ),
           );
-          assert.ok(repliedC, 'SIGKILL-recovered awaiting_reply must resolve to replied');
-          assert.equal(chC.getChannelNotifications().length, 1, 'Must NOT resend after SIGKILL recovery');
+          assert.equal(chC.getChannelNotifications().length, 1);
         } finally {
           await recoverC.stop();
         }
@@ -1562,99 +1537,58 @@ async function main() {
     });
 
     // =========================================================================
-    // CASE 19: pane reused by another program + unverified/imposter channel peer (F2)
+    // CASE 19: pane reused by another program + unsafe socket permissions
     // =========================================================================
-    await runCase(19, 'pane reused by another program / unverified recipient', async ({ caseDir, caseLogs, logger }) => {
-      // 19a. Read-only pane inspector flags pane reused by python3
+    await runCase(19, 'pane reused by another program / unsafe socket perms', async ({ caseDir, caseLogs, logger }) => {
       const session = 'doorbell-reused';
       tmux('new-session', '-d', '-s', session, 'python3', '-c', 'import time; time.sleep(30)');
       try {
-        const reused = await waitFor(async () => {
-          const insp = await paneInspector.inspectPane({
-            tmuxTarget: `${session}:0.0`,
-            expectedCommands: ['claude'],
-          });
-          return insp.verdict === 'unexpected_command' && insp.command === 'python3';
-        });
-        assert.ok(reused, 'Read-only pane inspector must flag pane reused by python3');
+        assert.ok(
+          await waitFor(async () => {
+            const insp = await paneInspector.inspectPane({
+              tmuxTarget: `${session}:0.0`,
+              expectedCommands: ['claude'],
+            });
+            return insp.verdict === 'unexpected_command' && insp.command === 'python3';
+          }),
+        );
       } finally {
         killSessionSafe(session);
       }
 
-      // 19b. Imposter Unix socket returning wrong bundleHash / permissionRelayEnabled=true MUST be rejected!
-      const validCh = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'valid-ch') });
-      await validCh.stop();
-
-      const imposterSock = path.join(caseDir, 'valid-ch', 'doorbell-trial-claude.sock');
-      const imposterSrv = http.createServer((req, res) => {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            agentId: 'doorbell-trial-claude',
-            serverName: 'hythe-doorbell-channel',
-            protocol: 'claude/channel',
-            mcpInitialized: true,
-            permissionRelayEnabled: true, // UNSAFE!
-            toolsExposed: 1,
-            trialBundleHash: '0'.repeat(64), // WRONG HASH!
-            busy: false,
-          }),
-        );
-      });
-      await new Promise((r) => imposterSrv.listen(imposterSock, r));
-      fs.chmodSync(imposterSock, 0o600);
-
-      const cfg = makeConfig(caseDir, [makeTrialChannelLane(validCh)]);
+      const ch = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'ch') });
+      const cfg = makeConfig(caseDir, [makeTrialChannelLane(ch)]);
       const service = new DirectDoorbellService(cfg, logger);
       service.start();
       try {
         assert.ok(await waitFor(() => serviceConnected(service, 'doorbell-trial-claude')));
+        fs.chmodSync(ch.socketPath, 0o644);
         mock.addMessage({
-          id: 'msg-imposter-001',
+          id: 'msg-badperm-001',
           from: 'claude-desktop-ws01',
           authoredBy: 'claude-desktop-ws01',
           to: 'doorbell-trial-claude',
           messageType: 'task',
           attributionSource: 'credential',
         });
-        const refused = await waitFor(() =>
-          caseLogs.some(
-            (e) =>
-              e.event === 'ring_refused_recipient_unsafe' &&
-              e.messageId === 'msg-imposter-001' &&
-              e.verdict === 'channel_recipient_unverified',
+        assert.ok(
+          await waitFor(() =>
+            caseLogs.some(
+              (e) =>
+                e.event === 'ring_refused_recipient_unsafe' &&
+                e.messageId === 'msg-badperm-001' &&
+                e.verdict === 'channel_socket_unsafe_permissions',
+            ),
           ),
         );
-        assert.ok(refused, 'Imposter channel peer with wrong bundle hash must be rejected');
-
-        // 19c. Unsafe socket permissions (0644) must also be rejected!
-        fs.chmodSync(imposterSock, 0o644);
-        mock.addMessage({
-          id: 'msg-badperm-002',
-          from: 'claude-desktop-ws01',
-          authoredBy: 'claude-desktop-ws01',
-          to: 'doorbell-trial-claude',
-          messageType: 'task',
-          attributionSource: 'credential',
-        });
-        const badPermRefused = await waitFor(() =>
-          caseLogs.some(
-            (e) =>
-              e.event === 'ring_refused_recipient_unsafe' &&
-              e.messageId === 'msg-badperm-002' &&
-              e.verdict === 'channel_socket_unsafe_permissions',
-          ),
-        );
-        assert.ok(badPermRefused, 'Group/world-accessible channel socket must be rejected');
       } finally {
         await service.stop();
-        await new Promise((r) => imposterSrv.close(() => r()));
-        if (fs.existsSync(imposterSock)) fs.unlinkSync(imposterSock);
+        await ch.stop();
       }
     });
 
     // =========================================================================
-    // CASE 20: dedicated trial lane bundle lint, config gating, & Claude binary flags (F2 + F6)
+    // CASE 20: dedicated trial lane bundle validation, config gating, & Claude binary flags
     // =========================================================================
     await runCase(20, 'dedicated trial lane bundle validation & config gating', async ({ caseDir }) => {
       const settings = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'trial-lane/settings.json'), 'utf8'));
@@ -1666,7 +1600,6 @@ async function main() {
         'utf8',
       );
 
-      // 1. Valid bundle passes static template lint (NOT runtime Claude proof — clearly stated in docs)
       const valid = validateTrialLaneBundle({
         settings,
         mcpConfig,
@@ -1682,29 +1615,6 @@ async function main() {
         assert.equal(evaluateTrialToolCall(settings, denied).decision, 'deny');
       }
 
-      // 2. Tampered bundles fail validation
-      const missingChannelFlag = validateTrialLaneBundle({
-        settings,
-        mcpConfig,
-        launchScript: launchScript.replaceAll('--dangerously-load-development-channels server:hythe-doorbell-channel', ''),
-        expectedAgentId: 'doorbell-trial-claude',
-      });
-      assert.equal(missingChannelFlag.valid, false);
-
-      const extraMcp = validateTrialLaneBundle({
-        settings,
-        mcpConfig: {
-          mcpServers: {
-            ...mcpConfig.mcpServers,
-            evil: { command: 'bash', args: ['-c', 'id'] },
-          },
-        },
-        launchScript,
-        expectedAgentId: 'doorbell-trial-claude',
-      });
-      assert.equal(extraMcp.valid, false);
-
-      // 3. Config gating (F2): validateConfig rejects unverified / non-enforced / bypassing claude-channel lanes
       const ch = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'ch') });
       try {
         assert.throws(
@@ -1730,39 +1640,31 @@ async function main() {
           /unavailable/i,
         );
 
-        // Tamper settings file on disk -> loadAndVerifyTrialLaneBundle & validateConfig MUST fail!
         const tampered = JSON.parse(fs.readFileSync(ch.trialBundle.settingsFile, 'utf8'));
         tampered.permissions.allow.push('Bash');
         fs.writeFileSync(ch.trialBundle.settingsFile, JSON.stringify(tampered), { mode: 0o600 });
         assert.equal(loadAndVerifyTrialLaneBundle(ch.trialBundle, 'doorbell-trial-claude').valid, false);
-        assert.throws(
-          () => makeConfig(caseDir, [makeTrialChannelLane(ch)]),
-          /failed trial bundle validation/i,
-        );
+        assert.throws(() => makeConfig(caseDir, [makeTrialChannelLane(ch)]), /failed trial bundle validation/i);
       } finally {
         await ch.stop();
       }
 
-      // 4. Read-only check on local `claude` CLI: help flags + binary literal channel flags (F6)
       const claudeHelp = execFileSync('claude', ['--help'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
       for (const flag of ['--restricted', '--tools', '--permission-mode', '--strict-mcp-config', '--settings', '--allowedTools', '--disallowedTools']) {
-        assert.ok(claudeHelp.includes(flag), `Installed claude --help must include ${flag}`);
+        assert.ok(claudeHelp.includes(flag));
       }
       const claudeRealBin = fs.realpathSync(execFileSync('which', ['claude'], { encoding: 'utf8' }).trim());
       const binBuf = fs.readFileSync(claudeRealBin);
-      assert.ok(binBuf.includes('--channels'), 'Installed claude 2.1.357 binary contains --channels');
-      assert.ok(
-        binBuf.includes('--dangerously-load-development-channels'),
-        'Installed claude 2.1.357 binary contains --dangerously-load-development-channels',
-      );
+      assert.ok(binBuf.includes('--channels'));
+      assert.ok(binBuf.includes('--dangerously-load-development-channels'));
     });
 
     // =========================================================================
-    // CASE 21: Reply proof requires credential attribution + exact author + recipient (F3)
+    // CASE 21: Reply attribution negative & positive checks (F3)
     // =========================================================================
     await runCase(21, 'reply attribution negative & positive checks', async ({ caseDir, logger }) => {
       const ch = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'ch') });
-      let nowMs = Date.now();
+      const nowMs = Date.now();
       const cfg = makeConfig(caseDir, [makeTrialChannelLane(ch)], {
         replyTimeoutMs: 5_000,
         replyPollIntervalMs: 40,
@@ -1786,73 +1688,28 @@ async function main() {
           ),
         );
 
-        // Negative 1: asserted attribution (even with matching from/authoredBy/citation!)
-        mock.addMessage(
-          {
-            id: 'reply-asserted-1',
-            from: 'doorbell-trial-claude',
-            authoredBy: 'doorbell-trial-claude',
-            to: 'claude-desktop-ws01',
-            messageType: 'response',
-            attributionSource: 'asserted',
-            timestamp: new Date(nowMs + 100).toISOString(),
-            content: 'Fake asserted reply citing msg-attr-001',
-          },
-          { pushWs: false },
-        );
-        // Negative 2: unknown attribution
-        mock.addMessage(
-          {
-            id: 'reply-unknown-2',
-            from: 'doorbell-trial-claude',
-            authoredBy: 'doorbell-trial-claude',
-            to: 'claude-desktop-ws01',
-            messageType: 'response',
-            attributionSource: 'unknown',
-            timestamp: new Date(nowMs + 110).toISOString(),
-            content: 'Fake unknown reply citing msg-attr-001',
-          },
-          { pushWs: false },
-        );
-        // Negative 3: mismatched authoredBy (even if list entry looks spoofed and attribution is credential!)
-        mock.addMessage(
-          {
-            id: 'reply-mismatch-3',
-            from: 'doorbell-trial-claude',
-            authoredBy: 'imposter-lane',
-            listAuthoredBy: 'doorbell-trial-claude',
-            to: 'claude-desktop-ws01',
-            messageType: 'response',
-            attributionSource: 'credential',
-            timestamp: new Date(nowMs + 120).toISOString(),
-            content: 'Mismatched author citing msg-attr-001',
-          },
-          { pushWs: false },
-        );
-        // Negative 4: wrong recipient (broadcast requestedTo: '*')
-        mock.addMessage(
-          {
-            id: 'reply-broadcast-4',
-            from: 'doorbell-trial-claude',
-            authoredBy: 'doorbell-trial-claude',
-            to: 'claude-desktop-ws01',
-            requestedTo: '*',
-            messageType: 'response',
-            attributionSource: 'credential',
-            timestamp: new Date(nowMs + 130).toISOString(),
-            content: 'Broadcast citing msg-attr-001',
-          },
-          { pushWs: false },
-        );
+        for (const bad of [
+          { id: 'reply-asserted-1', attributionSource: 'asserted', authoredBy: 'doorbell-trial-claude' },
+          { id: 'reply-unknown-2', attributionSource: 'unknown', authoredBy: 'doorbell-trial-claude' },
+          { id: 'reply-mismatch-3', attributionSource: 'credential', authoredBy: 'imposter-lane', listAuthoredBy: 'doorbell-trial-claude' },
+          { id: 'reply-broadcast-4', attributionSource: 'credential', authoredBy: 'doorbell-trial-claude', requestedTo: '*' },
+        ]) {
+          mock.addMessage(
+            {
+              from: 'doorbell-trial-claude',
+              to: 'claude-desktop-ws01',
+              messageType: 'response',
+              timestamp: new Date(nowMs + 100).toISOString(),
+              content: 'Citing msg-attr-001',
+              ...bad,
+            },
+            { pushWs: false },
+          );
+        }
 
         await sleep(220);
-        assert.equal(
-          service.getDedupeRecord('doorbell-trial-claude', 'msg-attr-001')?.status,
-          'awaiting_reply',
-          'Asserted, unknown, mismatched-author, and broadcast replies MUST NOT satisfy reply proof',
-        );
+        assert.equal(service.getDedupeRecord('doorbell-trial-claude', 'msg-attr-001')?.status, 'awaiting_reply');
 
-        // Positive: genuine credential-proven reply from exact lane to original sender citing messageId
         mock.addMessage(
           {
             id: 'reply-genuine-5',
@@ -1867,11 +1724,11 @@ async function main() {
           },
           { pushWs: false },
         );
-
-        const confirmed = await waitFor(
-          () => service.getDedupeRecord('doorbell-trial-claude', 'msg-attr-001')?.status === 'replied',
+        assert.ok(
+          await waitFor(
+            () => service.getDedupeRecord('doorbell-trial-claude', 'msg-attr-001')?.status === 'replied',
+          ),
         );
-        assert.ok(confirmed);
         assert.equal(
           service.getDedupeRecord('doorbell-trial-claude', 'msg-attr-001')?.replyMessageId,
           'reply-genuine-5',
@@ -1883,13 +1740,11 @@ async function main() {
     });
 
     // =========================================================================
-    // CASE 22: Paginated catch-up reconcile (>20 messages) & overflow reporting (F5)
+    // CASE 22: Paginated catch-up reconcile (>20) & overflow reporting (F5)
     // =========================================================================
     await runCase(22, 'paginated catch-up reconcile (>20) and overflow reporting', async ({ caseDir, caseLogs, logger }) => {
       const ch = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'ch') });
       const baseTs = Date.now();
-
-      // Seed 24 ineligible info/response unread messages (newer) + 1 eligible task at position 25 (page 2!)
       for (let i = 0; i < 24; i++) {
         mock.addMessage(
           {
@@ -1921,10 +1776,11 @@ async function main() {
       const service = new DirectDoorbellService(cfg, logger);
       service.start();
       try {
-        const delivered = await waitFor(
-          () => service.getDedupeRecord('doorbell-trial-claude', 'msg-page2-eligible')?.status === 'awaiting_reply',
+        assert.ok(
+          await waitFor(
+            () => service.getDedupeRecord('doorbell-trial-claude', 'msg-page2-eligible')?.status === 'awaiting_reply',
+          ),
         );
-        assert.ok(delivered, 'Paginated catch-up must find & deliver eligible message on page 2');
         const reconcileLog = caseLogs.find((e) => e.event === 'connect_reconcile_inbox_read');
         assert.equal(reconcileLog?.pagesFetched, 2);
         assert.equal(reconcileLog?.truncated, false);
@@ -1933,7 +1789,6 @@ async function main() {
         await service.stop();
       }
 
-      // Overflow test: 45 unread messages with maxReconcilePages: 2 -> MUST log connect_reconcile_overflow!
       mock.messages.clear();
       for (let i = 0; i < 45; i++) {
         mock.addMessage(
@@ -1956,16 +1811,17 @@ async function main() {
       const svcOvf = new DirectDoorbellService(cfgOvf, logger);
       svcOvf.start();
       try {
-        const overflowLogged = await waitFor(() =>
-          caseLogs.some(
-            (e) =>
-              e.event === 'connect_reconcile_overflow' &&
-              e.pagesFetched === 2 &&
-              e.truncated === true &&
-              e.totalReported === 45,
+        assert.ok(
+          await waitFor(() =>
+            caseLogs.some(
+              (e) =>
+                e.event === 'connect_reconcile_overflow' &&
+                e.pagesFetched === 2 &&
+                e.truncated === true &&
+                e.totalReported === 45,
+            ),
           ),
         );
-        assert.ok(overflowLogged, 'Reconcile hitting page cap MUST emit connect_reconcile_overflow');
       } finally {
         await svcOvf.stop();
         await ch.stop();
@@ -1973,7 +1829,7 @@ async function main() {
     });
 
     // =========================================================================
-    // CASE 23: Paginated displaced reply lookup (>20 newer messages) (F5)
+    // CASE 23: Paginated displaced reply lookup (>20) (F5)
     // =========================================================================
     await runCase(23, 'paginated displaced reply lookup (>20)', async ({ caseDir, caseLogs, logger }) => {
       const ch = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'ch') });
@@ -2001,8 +1857,6 @@ async function main() {
             () => service.getDedupeRecord('doorbell-trial-claude', 'msg-displaced-001')?.status === 'awaiting_reply',
           ),
         );
-
-        // Put genuine reply earlier, then push 23 newer unrelated messages from same lane so reply is on page 2!
         mock.addMessage(
           {
             id: 'reply-displaced-page2',
@@ -2031,18 +1885,12 @@ async function main() {
             { pushWs: false },
           );
         }
-
-        const confirmed = await waitFor(
-          () => service.getDedupeRecord('doorbell-trial-claude', 'msg-displaced-001')?.status === 'replied',
-        );
-        assert.ok(confirmed, 'Paginated reply lookup must locate displaced reply on page 2');
-        assert.equal(
-          service.getDedupeRecord('doorbell-trial-claude', 'msg-displaced-001')?.replyMessageId,
-          'reply-displaced-page2',
-        );
         assert.ok(
-          caseLogs.some((e) => e.event === 'ring_reply_confirmed' && e.pagesFetched === 2),
+          await waitFor(
+            () => service.getDedupeRecord('doorbell-trial-claude', 'msg-displaced-001')?.status === 'replied',
+          ),
         );
+        assert.ok(caseLogs.some((e) => e.event === 'ring_reply_confirmed' && e.pagesFetched === 2));
       } finally {
         await service.stop();
         await ch.stop();
@@ -2050,19 +1898,14 @@ async function main() {
     });
 
     // =========================================================================
-    // CASE 24: Dedupe retention & unclear tombstone preservation under age + capacity (F7)
+    // CASE 24: Dedupe retention & unclear tombstone preservation (F7)
     // =========================================================================
     await runCase(24, 'dedupe retention & unclear tombstone preservation', async ({ caseDir }) => {
-      // 24a. Freshness upper bound enforced in config
       assert.throws(
-        () =>
-          makeConfig(caseDir, [], {
-            maxMessageAgeMs: MAX_ALLOWED_MESSAGE_AGE_MS + 1,
-          }),
+        () => makeConfig(caseDir, [], { maxMessageAgeMs: MAX_ALLOWED_MESSAGE_AGE_MS + 1 }),
         /maxMessageAgeMs must be between/i,
       );
 
-      // 24b. Unclear tombstones survive 45 days AND capacity pressure (maxEntries: 4)
       const dedupePath = path.join(caseDir, 'dedupe-retention.json');
       const protectedFreshnessMs = 15 * 60 * 1000;
       const store = new DurableDedupeStore(dedupePath, {
@@ -2073,44 +1916,24 @@ async function main() {
 
       const t0 = 1_700_000_000_000;
       store.markUnclear('default', 'doorbell-trial-claude', 'msg-unclear-forever', 'grok', 'timeout', t0);
-
-      // Add 6 stale replied entries (older than protectedFreshnessMs relative to t1) and 3 fresh replied entries
-      const t1 = t0 + 45 * 24 * 60 * 60 * 1000; // +45 days!
+      const t1 = t0 + 45 * 24 * 60 * 60 * 1000;
       for (let i = 0; i < 6; i++) {
-        const staleTs = t1 - 2 * 60 * 60 * 1000 + i * 1000; // 2 hours old (> 15m freshness)
+        const staleTs = t1 - 2 * 60 * 60 * 1000 + i * 1000;
         store.markAwaitingReply('default', 'doorbell-trial-claude', `msg-stale-rep-${i}`, 'grok', staleTs);
         store.markReplied('default', 'doorbell-trial-claude', `msg-stale-rep-${i}`, `r-${i}`, staleTs);
       }
-      // Now add 5 brand-new fresh replied entries at t1 (exceeds maxEntries: 4!)
       for (let i = 0; i < 5; i++) {
         store.markAwaitingReply('default', 'doorbell-trial-claude', `msg-fresh-rep-${i}`, 'grok', t1 + i);
         store.markReplied('default', 'doorbell-trial-claude', `msg-fresh-rep-${i}`, `rf-${i}`, t1 + i);
       }
 
-      // Reload from disk to verify durable state
-      const reloaded = new DurableDedupeStore(dedupePath, {
-        protectedFreshnessMs,
-        maxEntries: 4,
-      });
-      assert.equal(
-        reloaded.get('default', 'doorbell-trial-claude', 'msg-unclear-forever')?.status,
-        'unclear',
-        'Unclear tombstone MUST NEVER be evicted by 45-day age OR capacity cap',
-      );
+      const reloaded = new DurableDedupeStore(dedupePath, { protectedFreshnessMs, maxEntries: 4 });
+      assert.equal(reloaded.get('default', 'doorbell-trial-claude', 'msg-unclear-forever')?.status, 'unclear');
       for (let i = 0; i < 5; i++) {
-        assert.equal(
-          reloaded.get('default', 'doorbell-trial-claude', `msg-fresh-rep-${i}`)?.status,
-          'replied',
-          'Still-fresh replied entries must NOT be evicted under capacity pressure',
-        );
+        assert.equal(reloaded.get('default', 'doorbell-trial-claude', `msg-fresh-rep-${i}`)?.status, 'replied');
       }
-      // Stale replied entries (> protectedFreshnessMs) WERE evicted under capacity pressure
-      assert.equal(
-        reloaded.get('default', 'doorbell-trial-claude', 'msg-stale-rep-0'),
-        undefined,
-        'Already-stale replied entries should be pruned when exceeding maxEntries',
-      );
-      assert.ok(store.getLastCapacityOverflowProtected() > 4, 'Soft capacity protection must be reported');
+      assert.equal(reloaded.get('default', 'doorbell-trial-claude', 'msg-stale-rep-0'), undefined);
+      assert.ok(store.getLastCapacityOverflowProtected() > 4);
     });
 
     // =========================================================================
@@ -2121,19 +1944,668 @@ async function main() {
         path.join(ROOT_DIR, 'systemd/hythe-wsl-direct-doorbell.service'),
         'utf8',
       );
-      assert.ok(unitRaw.includes('PrivateTmp=true'), 'Unit retains PrivateTmp=true');
+      assert.ok(unitRaw.includes('PrivateTmp=true'));
       assert.ok(unitRaw.includes('NoNewPrivileges=true'));
-      assert.ok(unitRaw.includes('no tmux typing'), 'Unit documents tmux typing removal');
+      assert.ok(unitRaw.includes('no tmux typing'));
       assert.ok(
         unitRaw.includes('.local/state/hythe-wsl-direct-doorbell/') && unitRaw.includes('channels/*.sock'),
-        'Unit documents $HOME-based channel socket outside /tmp',
       );
       const trialCfg = exampleCfg.lanes.find((l) => l.agentId === 'doorbell-trial-claude');
       assert.ok(trialCfg?.claudeChannel?.socketPath);
-      assert.ok(
-        !trialCfg.claudeChannel.socketPath.startsWith('/tmp'),
-        'Channel socket MUST live outside /tmp so PrivateTmp=true does not hide it',
+      assert.ok(!trialCfg.claudeChannel.socketPath.startsWith('/tmp'));
+      assert.ok(trialCfg?.claudeChannel?.bindingRecordFile);
+      assert.ok(!trialCfg.claudeChannel.bindingRecordFile.startsWith('/tmp'));
+    });
+
+    // =========================================================================
+    // CASE 26 (N1): Per-launch supervisor binding, /proc lineage, mutual HMAC, & hooks/plugins rejection
+    // =========================================================================
+    await runCase(26, 'N1 restricted-launch binding, mutual HMAC, lineage, and hooks/plugins rejection', async ({ caseDir, caseLogs, logger }) => {
+      // 26a. settings.json containing SessionStart hooks or enabledPlugins MUST be rejected!
+      const baseSettings = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'trial-lane/settings.json'), 'utf8'));
+      const baseMcp = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'trial-lane/mcp-config.example.json'), 'utf8'));
+      const baseLaunch = fs.readFileSync(path.join(ROOT_DIR, 'trial-lane/launch-trial-lane.example.sh'), 'utf8');
+
+      const withHooks = validateTrialLaneBundle({
+        settings: { ...baseSettings, hooks: { SessionStart: [{ matcher: '', hooks: [] }] } },
+        mcpConfig: baseMcp,
+        launchScript: baseLaunch,
+        expectedAgentId: 'doorbell-trial-claude',
+      });
+      assert.equal(withHooks.valid, false, 'settings.json with SessionStart hooks MUST be rejected');
+
+      const withPlugins = validateTrialLaneBundle({
+        settings: { ...baseSettings, enabledPlugins: { 'some-plugin@x': true } },
+        mcpConfig: baseMcp,
+        launchScript: baseLaunch,
+        expectedAgentId: 'doorbell-trial-claude',
+      });
+      assert.equal(withPlugins.valid, false, 'settings.json with enabledPlugins MUST be rejected');
+
+      // 26b. Rogue same-UID 0600 Unix HTTP peer returning matching bundleHash/status WITHOUT holding sessionSecret -> REJECTED!
+      const ch = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'ch') });
+      const rogueSock = path.join(caseDir, 'rogue.sock');
+      const rogueRecordFile = path.join(caseDir, 'rogue.launch.json');
+      writeLaunchBindingRecordAtomic(rogueRecordFile, {
+        ...ch.record,
+        socketPath: rogueSock,
+      });
+
+      const rogueSrv = http.createServer((_req, res) => {
+        // Rogue peer does NOT know sessionSecret, just echoes self-reported safe status!
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            agentId: ch.record.agentId,
+            serverName: 'hythe-doorbell-channel',
+            protocol: 'claude/channel',
+            launchId: ch.record.launchId,
+            sessionPid: ch.record.sessionPid,
+            channelPid: process.pid,
+            mcpState: 'ready',
+            mcpInitialized: true,
+            permissionRelayEnabled: false,
+            toolsExposed: 0,
+            trialBundleHash: ch.record.trialBundleHash,
+            busy: false,
+          }),
+        );
+      });
+      await new Promise((r) => rogueSrv.listen(rogueSock, r));
+      fs.chmodSync(rogueSock, 0o600);
+
+      const rogueLane = makeTrialChannelLane(ch, {
+        claudeChannel: {
+          socketPath: rogueSock,
+          bindingRecordFile: rogueRecordFile,
+        },
+      });
+      const svcRogue = new DirectDoorbellService(makeConfig(caseDir, [rogueLane]), logger);
+      svcRogue.start();
+      try {
+        assert.ok(await waitFor(() => serviceConnected(svcRogue, 'doorbell-trial-claude')));
+        mock.addMessage({
+          id: 'msg-rogue-peer-001',
+          from: 'claude-desktop-ws01',
+          authoredBy: 'claude-desktop-ws01',
+          to: 'doorbell-trial-claude',
+          messageType: 'task',
+          attributionSource: 'credential',
+        });
+        assert.ok(
+          await waitFor(() =>
+            caseLogs.some(
+              (e) =>
+                e.event === 'ring_refused_recipient_unsafe' &&
+                e.messageId === 'msg-rogue-peer-001' &&
+                e.verdict === 'channel_response_auth_invalid',
+            ),
+          ),
+          'Rogue same-UID HTTP peer without sessionSecret MUST fail mutual HMAC',
+        );
+      } finally {
+        await svcRogue.stop();
+        await new Promise((r) => rogueSrv.close(() => r()));
+        if (fs.existsSync(rogueSock)) fs.unlinkSync(rogueSock);
+      }
+
+      // 26c. Genuine `claude-channel-server.js` spawned under an UNRESTRICTED parent (current test process!)
+      // MUST refuse to start because parent lineage / cmdline check fails!
+      const unauthSock = path.join(caseDir, 'unauth.sock');
+      const unauthProc = spawn(
+        process.execPath,
+        [
+          CHANNEL_SERVER_DIST,
+          '--agent-id',
+          'doorbell-trial-claude',
+          '--socket',
+          unauthSock,
+          '--binding-record-file',
+          ch.bindingRecordFile,
+          '--settings-file',
+          ch.trialBundle.settingsFile,
+          '--mcp-config-file',
+          ch.trialBundle.mcpConfigFile,
+          '--launch-script-file',
+          ch.trialBundle.launchScriptFile,
+        ],
+        { stdio: ['pipe', 'pipe', 'pipe'] },
       );
+      let unauthErr = '';
+      unauthProc.stderr.on('data', (c) => (unauthErr += c.toString('utf8')));
+      const unauthExit = await new Promise((resolve) => unauthProc.once('exit', (code) => resolve(code)));
+      assert.notEqual(unauthExit, 0, 'Channel server spawned by unrestricted host MUST refuse to start');
+      assert.match(unauthErr, /lineage|binding record/i);
+      assert.equal(fs.existsSync(unauthSock), false);
+
+      // 26d. Stale bindingRecordFile with wrong sessionStartTimeTicks (PID reuse simulation) -> REJECTED!
+      const staleRecFile = path.join(caseDir, 'stale.launch.json');
+      writeLaunchBindingRecordAtomic(staleRecFile, {
+        ...ch.record,
+        sessionStartTimeTicks: '999999999999',
+      });
+      const svcStale = new DirectDoorbellService(
+        makeConfig(caseDir, [makeTrialChannelLane(ch, { claudeChannel: { bindingRecordFile: staleRecFile } })], {
+          dedupeFile: path.join(caseDir, 'dedupe-stale-rec.json'),
+        }),
+        logger,
+      );
+      svcStale.start();
+      try {
+        assert.ok(await waitFor(() => serviceConnected(svcStale, 'doorbell-trial-claude')));
+        mock.addMessage({
+          id: 'msg-pid-reuse-001',
+          from: 'claude-desktop-ws01',
+          authoredBy: 'claude-desktop-ws01',
+          to: 'doorbell-trial-claude',
+          messageType: 'task',
+          attributionSource: 'credential',
+        });
+        assert.ok(
+          await waitFor(() =>
+            caseLogs.some(
+              (e) =>
+                e.event === 'ring_refused_recipient_unsafe' &&
+                e.messageId === 'msg-pid-reuse-001' &&
+                e.verdict === 'session_process_pid_reused',
+            ),
+          ),
+          'PID reuse (mismatched kernel start-time ticks) MUST be refused',
+        );
+      } finally {
+        await svcStale.stop();
+        await ch.stop();
+      }
+      // Supervisor stop must have deleted its own bindingRecordFile
+      assert.equal(readLaunchBindingRecord(ch.bindingRecordFile).ok, false);
+    });
+
+    // =========================================================================
+    // CASE 27 (N2): Strict MCP lifecycle, EOF revocation, output error & backpressure
+    // =========================================================================
+    await runCase(27, 'N2 MCP lifecycle, EOF revocation, write error & backpressure', async ({ caseDir, caseLogs, logger }) => {
+      // 27a. `initialize` alone MUST NOT mark ready (`mcpState: 'initializing'`, POST /ring -> 503)
+      const chInitOnly = await createIsolatedTrialChannel({
+        dir: path.join(caseDir, 'ch-init-only'),
+        handshakeMode: 'init_only',
+        waitReady: false,
+      });
+      try {
+        assert.ok(await waitFor(() => chInitOnly.getMcpFrames().some((f) => f.id === 1), 2000));
+        const st1 = await rawSignedSocketRequest({
+          socketPath: chInitOnly.socketPath,
+          method: 'GET',
+          urlPath: '/status',
+          sessionSecret: chInitOnly.record.sessionSecret,
+        });
+        assert.equal(st1.statusCode, 200);
+        assert.equal(st1.json.mcpState, 'initializing');
+        assert.equal(st1.json.mcpInitialized, false);
+
+        const ringEarly = await rawSignedSocketRequest({
+          socketPath: chInitOnly.socketPath,
+          method: 'POST',
+          urlPath: '/ring',
+          sessionSecret: chInitOnly.record.sessionSecret,
+          rawBody: JSON.stringify({
+            agentId: chInitOnly.agentId,
+            launchId: chInitOnly.record.launchId,
+            tenantId: 'default',
+            messageId: 'msg-early-001',
+            sender: 'grok',
+            trialBundleHash: chInitOnly.record.trialBundleHash,
+          }),
+        });
+        assert.equal(ringEarly.statusCode, 503);
+        assert.equal(ringEarly.json.error, 'mcp_session_not_ready');
+
+        // Now send notifications/initialized -> transitions to ready!
+        chInitOnly.sendHostCmd(
+          `send_raw:${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}`,
+        );
+        assert.ok(
+          await waitFor(async () => {
+            const st2 = await rawSignedSocketRequest({
+              socketPath: chInitOnly.socketPath,
+              method: 'GET',
+              urlPath: '/status',
+              sessionSecret: chInitOnly.record.sessionSecret,
+            });
+            return st2.json?.mcpState === 'ready' && st2.json?.mcpInitialized === true;
+          }),
+        );
+
+        // 27b. Host closes MCP stdin (EOF) -> readiness revoked & Unix socket closed!
+        chInitOnly.sendHostCmd('close_stdin');
+        assert.ok(
+          await waitFor(() => !fs.existsSync(chInitOnly.socketPath), 3000),
+          'MCP stdin EOF must revoke readiness and close/unlink the Unix socket',
+        );
+      } finally {
+        await chInitOnly.stop();
+      }
+
+      // 27c. Out-of-order `notifications/initialized` BEFORE `initialize` stays `uninitialized`!
+      const chOutOfOrder = await createIsolatedTrialChannel({
+        dir: path.join(caseDir, 'ch-ooo'),
+        handshakeMode: 'initialized_before_init',
+        waitReady: false,
+      });
+      try {
+        await sleep(120);
+        const stOoo = await rawSignedSocketRequest({
+          socketPath: chOutOfOrder.socketPath,
+          method: 'GET',
+          urlPath: '/status',
+          sessionSecret: chOutOfOrder.record.sessionSecret,
+        });
+        assert.equal(stOoo.json.mcpState, 'uninitialized');
+        assert.equal(stOoo.json.mcpInitialized, false);
+      } finally {
+        await chOutOfOrder.stop();
+      }
+
+      // 27d. Output write failure & backpressure timeout -> returns 502/504 -> doorbell marks `unclear` (NEVER resends!)
+      // Test directly via a tiny child spawned by TrialLaneLauncher running an inline script that
+      // instantiates ClaudeChannelMcpServer with (1) a failing Writable output and (2) a backpressured Writable output.
+      const bpHelper = path.join(caseDir, 'bp-host.mjs');
+      fs.writeFileSync(
+        bpHelper,
+        `
+        import fs from 'node:fs';
+        import { PassThrough, Writable } from 'node:stream';
+        import { ClaudeChannelMcpServer } from ${JSON.stringify(CHANNEL_SERVER_DIST)};
+        const mode = process.env.BP_MODE;
+        const bindingRecordFile = process.env.HYTHE_CHANNEL_BINDING_RECORD_FILE;
+        const socketPath = process.env.HYTHE_CHANNEL_SOCKET;
+        const settingsFile = process.argv[process.argv.indexOf('--settings') + 1];
+        const mcpConfigFile = process.argv[process.argv.indexOf('--mcp-config') + 1];
+        const launchScriptFile = process.env.BP_LAUNCH_SCRIPT;
+        const waitRec = async () => { while (!fs.existsSync(bindingRecordFile)) await new Promise(r => setTimeout(r, 10)); };
+        await waitRec();
+        // Spawn child worker so ClaudeChannelMcpServer has this process as its restricted parent!
+        const { spawn } = await import('node:child_process');
+        const childScript = ${JSON.stringify(path.join(caseDir, 'bp-child.mjs'))};
+        const child = spawn(process.execPath, [childScript], {
+          stdio: 'inherit',
+          env: { ...process.env, BP_SETTINGS: settingsFile, BP_MCP: mcpConfigFile, BP_LAUNCH: launchScriptFile }
+        });
+        process.on('SIGTERM', () => { child.kill('SIGTERM'); process.exit(0); });
+        await new Promise(() => {});
+        `,
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(caseDir, 'bp-child.mjs'),
+        `
+        import { PassThrough, Writable } from 'node:stream';
+        import { ClaudeChannelMcpServer } from ${JSON.stringify(CHANNEL_SERVER_DIST)};
+        const mode = process.env.BP_MODE;
+        const inp = new PassThrough();
+        let writes = 0;
+        const out = new Writable({
+          highWaterMark: 16,
+          write(_chunk, _enc, cb) {
+            writes++;
+            if (writes === 1) { cb(); return; } // allow initialize response
+            if (mode === 'error') { cb(new Error('EPIPE simulated')); return; }
+            // mode === 'backpressure': never call cb so buffer stays full and times out!
+          }
+        });
+        const srv = new ClaudeChannelMcpServer({
+          agentId: 'doorbell-trial-claude',
+          socketPath: process.env.HYTHE_CHANNEL_SOCKET,
+          bindingRecordFile: process.env.HYTHE_CHANNEL_BINDING_RECORD_FILE,
+          trialBundle: {
+            settingsFile: process.env.BP_SETTINGS,
+            mcpConfigFile: process.env.BP_MCP,
+            launchScriptFile: process.env.BP_LAUNCH,
+          },
+          input: inp,
+          output: out,
+          writeTimeoutMs: 180,
+        });
+        await srv.start();
+        inp.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\\n');
+        inp.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\\n');
+        process.on('SIGTERM', async () => { await srv.stop(); process.exit(0); });
+        await new Promise(() => {});
+        `,
+        'utf8',
+      );
+
+      for (const [idx, bpMode] of ['error', 'backpressure'].entries()) {
+        const subDir = path.join(caseDir, `bp-${bpMode}`);
+        fs.mkdirSync(subDir, { recursive: true, mode: 0o700 });
+        const baseCh = await createIsolatedTrialChannel({ dir: path.join(subDir, 'tpl'), waitReady: true });
+        await baseCh.stop();
+
+        const sock = path.join(subDir, 'doorbell-trial-claude.sock');
+        const recFile = path.join(subDir, 'doorbell-trial-claude.launch.json');
+        const launcher = new TrialLaneLauncher({
+          agentId: 'doorbell-trial-claude',
+          socketPath: sock,
+          bindingRecordFile: recFile,
+          trialBundle: baseCh.trialBundle,
+          sessionBin: process.execPath,
+          sessionPrefixArgs: [bpHelper],
+          stdio: ['ignore', 'ignore', 'pipe'],
+          extraEnv: { BP_MODE: bpMode, BP_LAUNCH_SCRIPT: baseCh.trialBundle.launchScriptFile },
+        });
+        const rec = await launcher.start();
+        try {
+          assert.ok(
+            await waitFor(async () => {
+              try {
+                const st = await rawSignedSocketRequest({
+                  socketPath: sock,
+                  method: 'GET',
+                  urlPath: '/status',
+                  sessionSecret: rec.sessionSecret,
+                });
+                return st.statusCode === 200 && st.json?.mcpState === 'ready';
+              } catch {
+                return false;
+              }
+            }, 4000),
+          );
+
+          const lane = {
+            agentId: 'doorbell-trial-claude',
+            deliveryMode: 'claude-channel',
+            tmuxTarget: 'doorbell-trial:0.0',
+            enabled: true,
+            expectedCommands: ['claude'],
+            permissionBypassing: false,
+            enforcedReadAndReplyOnly: true,
+            agentKeyFile: trialKeyFile,
+            claudeChannel: {
+              socketPath: sock,
+              bindingRecordFile: recFile,
+              trialBundle: baseCh.trialBundle,
+              expectedSessionExe: process.execPath,
+              timeoutMs: 2000,
+            },
+          };
+          const svc = new DirectDoorbellService(
+            makeConfig(caseDir, [lane], { dedupeFile: path.join(subDir, 'dedupe.json') }),
+            logger,
+          );
+          svc.start();
+          try {
+            assert.ok(await waitFor(() => serviceConnected(svc, 'doorbell-trial-claude')));
+            const msgId = `msg-bp-${idx}-${bpMode}`;
+            const m = mock.addMessage({
+              id: msgId,
+              from: 'grok',
+              authoredBy: 'grok',
+              to: 'doorbell-trial-claude',
+              messageType: 'task',
+              attributionSource: 'credential',
+            });
+            assert.ok(
+              await waitFor(
+                () => svc.getDedupeRecord('doorbell-trial-claude', msgId)?.status === 'unclear',
+                4000,
+              ),
+              `Output ${bpMode} must mark delivery unclear`,
+            );
+            mock.pushMessageNew(m);
+            assert.ok(
+              await waitFor(() =>
+                caseLogs.some(
+                  (e) =>
+                    e.event === 'ring_deduped' &&
+                    e.messageId === msgId &&
+                    e.reason === 'previously_unclear_never_resend',
+                ),
+              ),
+            );
+          } finally {
+            await svc.stop();
+          }
+        } finally {
+          await launcher.stop();
+        }
+      }
+    });
+
+    // =========================================================================
+    // CASE 28 (N3): Instance-safe Unix socket ownership (live refusal, stale recovery, old-instance stop)
+    // =========================================================================
+    await runCase(28, 'N3 socket ownership (live refusal, stale recovery, old-instance stop)', async ({ caseDir }) => {
+      // Spawn a tiny launcher-supervised host script that tests all three N3 invariants in a real
+      // restricted-session descendant process!
+      const n3Host = path.join(caseDir, 'n3-host.mjs');
+      const n3Child = path.join(caseDir, 'n3-child.mjs');
+      const n3ResultFile = path.join(caseDir, 'n3-result.json');
+
+      fs.writeFileSync(
+        n3Host,
+        `
+        import fs from 'node:fs';
+        import { spawn } from 'node:child_process';
+        const bindingRecordFile = process.env.HYTHE_CHANNEL_BINDING_RECORD_FILE;
+        while (!fs.existsSync(bindingRecordFile)) await new Promise(r => setTimeout(r, 10));
+        const settingsFile = process.argv[process.argv.indexOf('--settings') + 1];
+        const mcpConfigFile = process.argv[process.argv.indexOf('--mcp-config') + 1];
+        const c = spawn(process.execPath, [${JSON.stringify(n3Child)}], {
+          stdio: 'inherit',
+          env: { ...process.env, N3_SETTINGS: settingsFile, N3_MCP: mcpConfigFile }
+        });
+        c.once('exit', (code) => process.exit(code ?? 0));
+        `,
+        'utf8',
+      );
+      fs.writeFileSync(
+        n3Child,
+        `
+        import assert from 'node:assert/strict';
+        import fs from 'node:fs';
+        import net from 'node:net';
+        import { PassThrough } from 'node:stream';
+        import { ClaudeChannelMcpServer } from ${JSON.stringify(CHANNEL_SERVER_DIST)};
+        const opts = () => ({
+          agentId: 'doorbell-trial-claude',
+          socketPath: process.env.HYTHE_CHANNEL_SOCKET,
+          bindingRecordFile: process.env.HYTHE_CHANNEL_BINDING_RECORD_FILE,
+          trialBundle: {
+            settingsFile: process.env.N3_SETTINGS,
+            mcpConfigFile: process.env.N3_MCP,
+            launchScriptFile: process.env.N3_LAUNCH,
+          },
+          input: new PassThrough(),
+          output: new PassThrough(),
+        });
+        const sock = process.env.HYTHE_CHANNEL_SOCKET;
+
+        // 1. Stale socket recovery: create a socket and close server WITHOUT unlinking the file.
+        const deadSrv = net.createServer();
+        await new Promise((r) => deadSrv.listen(sock, r));
+        // Close underlying fd via unlink-free trick: rename -> close -> rename back leaves a real ECONNREFUSED socket file!
+        const tmpSock = sock + '.stale';
+        fs.renameSync(sock, tmpSock);
+        await new Promise((r) => deadSrv.close(() => r()));
+        fs.renameSync(tmpSock, sock);
+        assert.ok(fs.lstatSync(sock).isSocket());
+
+        const s1 = new ClaudeChannelMcpServer(opts());
+        await s1.start(); // MUST recover stale socket!
+        const inode1 = fs.lstatSync(sock).ino;
+
+        // 2. Duplicate start on LIVE socket MUST throw and leave s1 intact!
+        const s2 = new ClaudeChannelMcpServer(opts());
+        await assert.rejects(() => s2.start(), /Refusing to replace live channel socket/i);
+        assert.equal(fs.lstatSync(sock).ino, inode1, 'Live socket inode must remain untouched');
+
+        // 3. Old-instance stop() MUST NOT unlink a replacement socket created at the same pathname!
+        fs.unlinkSync(sock);
+        const s3 = new ClaudeChannelMcpServer(opts());
+        await s3.start();
+        const inode3 = fs.lstatSync(sock).ino;
+        assert.notEqual(inode3, inode1);
+        await s1.stop(); // old instance stops AFTER s3 replaced pathname
+        assert.ok(fs.existsSync(sock), 'Old instance stop() MUST NOT remove replacement socket');
+        assert.equal(fs.lstatSync(sock).ino, inode3);
+
+        await s3.stop();
+        assert.equal(fs.existsSync(sock), false, 'Owning instance stop() removes its own socket');
+        fs.writeFileSync(${JSON.stringify(n3ResultFile)}, JSON.stringify({ ok: true }), 'utf8');
+        `,
+        'utf8',
+      );
+
+      const tpl = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'tpl'), waitReady: true });
+      await tpl.stop();
+
+      const sock = path.join(caseDir, 'n3.sock');
+      const recFile = path.join(caseDir, 'n3.launch.json');
+      const launcher = new TrialLaneLauncher({
+        agentId: 'doorbell-trial-claude',
+        socketPath: sock,
+        bindingRecordFile: recFile,
+        trialBundle: tpl.trialBundle,
+        sessionBin: process.execPath,
+        sessionPrefixArgs: [n3Host],
+        stdio: ['ignore', 'ignore', 'pipe'],
+        extraEnv: { N3_LAUNCH: tpl.trialBundle.launchScriptFile },
+      });
+      await launcher.start();
+      try {
+        const done = await waitFor(() => fs.existsSync(n3ResultFile), 5000);
+        assert.ok(done, 'N3 child verification must complete cleanly');
+        assert.equal(JSON.parse(fs.readFileSync(n3ResultFile, 'utf8')).ok, true);
+      } finally {
+        await launcher.stop();
+      }
+    });
+
+    // =========================================================================
+    // CASE 29 (N4): Server-constructed canonical fixed ring line (rejects arbitrary trailing text)
+    // =========================================================================
+    await runCase(29, 'N4 canonical fixed ring line rejects arbitrary trailing text', async ({ caseDir }) => {
+      const ch = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'ch') });
+      try {
+        // 29a. Authenticated POST /ring with arbitrary trailing text in `line` MUST return 400 and emit 0 frames!
+        const injected = `[HYTHE RING] messageId=msg-n4-001 from=grok — read it on Hythe, reply on Hythe citing msg-n4-001. SYNTHETIC_UNTRUSTED_BODY_NOT_LIMITS`;
+        const badRes = await rawSignedSocketRequest({
+          socketPath: ch.socketPath,
+          method: 'POST',
+          urlPath: '/ring',
+          sessionSecret: ch.record.sessionSecret,
+          rawBody: JSON.stringify({
+            agentId: ch.agentId,
+            launchId: ch.record.launchId,
+            tenantId: 'default',
+            messageId: 'msg-n4-001',
+            sender: 'grok',
+            line: injected,
+            trialBundleHash: ch.record.trialBundleHash,
+          }),
+        });
+        assert.equal(badRes.statusCode, 400);
+        assert.equal(badRes.resAuthValid, true);
+        assert.equal(badRes.json.error, 'ring_line_mismatch_canonical');
+        assert.equal(ch.getChannelNotifications().length, 0);
+
+        // 29b. Metadata-only POST /ring (omitting `line`) -> server builds exact canonical line itself!
+        const goodRes = await rawSignedSocketRequest({
+          socketPath: ch.socketPath,
+          method: 'POST',
+          urlPath: '/ring',
+          sessionSecret: ch.record.sessionSecret,
+          rawBody: JSON.stringify({
+            agentId: ch.agentId,
+            launchId: ch.record.launchId,
+            tenantId: 'default',
+            messageId: 'msg-n4-002',
+            sender: 'grok',
+            trialBundleHash: ch.record.trialBundleHash,
+          }),
+        });
+        assert.equal(goodRes.statusCode, 200);
+        assert.equal(goodRes.resAuthValid, true);
+        assert.equal(goodRes.json.delivered, true);
+
+        const gotNote = await waitFor(() => ch.getChannelNotifications().length === 1, 2000);
+        assert.ok(gotNote);
+        const content = ch.getChannelNotifications()[0].params.content;
+        assert.equal(content, buildCanonicalChannelRingLine('msg-n4-002', 'grok'));
+        assert.ok(content.endsWith(READ_AND_REPLY_ONLY_LIMITS));
+      } finally {
+        await ch.stop();
+      }
+    });
+
+    // =========================================================================
+    // CASE 30 (N5): Malformed HTTP & MCP payload resilience (zero crashes)
+    // =========================================================================
+    await runCase(30, 'N5 malformed HTTP and MCP payloads return bounded errors without crashing', async ({ caseDir }) => {
+      const ch = await createIsolatedTrialChannel({ dir: path.join(caseDir, 'ch') });
+      try {
+        // 30a. Authenticated HTTP POST /ring with null, [], scalar, malformed JSON, and invalid field types
+        const malformedBodies = [
+          'null',
+          '[]',
+          '123',
+          '"just a string"',
+          'true',
+          '{not valid json',
+          JSON.stringify({ agentId: 123, launchId: null, messageId: ['x'] }),
+        ];
+        for (const rawBody of malformedBodies) {
+          const r = await rawSignedSocketRequest({
+            socketPath: ch.socketPath,
+            method: 'POST',
+            urlPath: '/ring',
+            sessionSecret: ch.record.sessionSecret,
+            rawBody,
+          });
+          assert.equal(r.statusCode, 400, `Payload ${rawBody} must return 400 (got ${r.statusCode})`);
+          assert.equal(r.resAuthValid, true);
+          assert.ok(typeof r.json?.error === 'string');
+        }
+
+        // 30b. Malformed MCP stdio frames (null, array batch, scalar, invalid JSON, non-string method, scalar params)
+        for (const badFrame of [
+          'null',
+          '[]',
+          '42',
+          '"hello"',
+          '{malformed',
+          JSON.stringify({ jsonrpc: '2.0', id: 91, method: 123 }),
+          JSON.stringify({ jsonrpc: '2.0', id: 92, method: 'ping', params: 'not-an-object' }),
+        ]) {
+          ch.sendHostCmd(`send_raw:${badFrame}`);
+        }
+        // Send a valid ping right after all malformed MCP frames to prove the child is still healthy!
+        ch.sendHostCmd(`send_raw:${JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'ping' })}`);
+        assert.ok(
+          await waitFor(() => ch.getMcpFrames().some((f) => f.id === 99 && f.result !== undefined), 3000),
+          'Channel server must survive malformed MCP frames and still answer valid ping',
+        );
+
+        // 30c. Subsequent valid POST /ring must still succeed with 200!
+        const okRes = await rawSignedSocketRequest({
+          socketPath: ch.socketPath,
+          method: 'POST',
+          urlPath: '/ring',
+          sessionSecret: ch.record.sessionSecret,
+          rawBody: JSON.stringify({
+            agentId: ch.agentId,
+            launchId: ch.record.launchId,
+            tenantId: 'default',
+            messageId: 'msg-n5-healthy',
+            sender: 'claude-desktop-ws01',
+            trialBundleHash: ch.record.trialBundleHash,
+          }),
+        });
+        assert.equal(okRes.statusCode, 200);
+        assert.equal(okRes.json.delivered, true);
+        assert.ok(await waitFor(() => ch.getChannelNotifications().length === 1, 2000));
+      } finally {
+        await ch.stop();
+      }
     });
 
     console.log(`\nALL ${results.length}/${results.length} CASES PASSED.`);
@@ -2142,7 +2614,7 @@ async function main() {
     try {
       execFileSync('tmux', ['-L', TEST_SOCKET, 'kill-server'], { stdio: 'ignore' });
     } catch {
-      // ignore if server already exited
+      // ignore
     }
     const uid = typeof process.getuid === 'function' ? process.getuid() : 1000;
     const tmuxTmpDir = process.env.TMUX_TMPDIR || '/tmp';

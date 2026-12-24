@@ -1,51 +1,81 @@
 #!/usr/bin/env node
 /**
  * Dedicated Claude Code MCP Channel Server (`hythe-doorbell-channel`) for the
- * restricted trial lane (`doorbell-trial-claude`).
+ * restricted trial lane (`doorbell-trial-claude`) — Rev 4 (N1–N5 hardened).
  *
- * Security & Protocol Design (Rev 3 / F2 + F6 + F8):
- * - Implements the MCP stdio JSON-RPC 2.0 channel protocol declaring ONLY
- *   `capabilities.experimental["claude/channel"] = {}`.
- * - Explicitly does NOT declare `claude/channel/permission` (ZERO permission relay).
- * - Exposes ZERO MCP tools (`tools/list` returns `[]`).
- * - Validates the local restricted trial bundle (`settings.json`, `mcp-config.json`,
- *   `launch-trial-lane.sh`) at startup and computes its SHA-256 `trialBundleHash`.
- * - Listens on an owner-only (`0600` in a `0700` dir) Unix domain socket OUTSIDE `/tmp`
- *   (e.g. `~/.local/state/hythe-wsl-direct-doorbell/channels/doorbell-trial-claude.sock`)
- *   so `PrivateTmp=true` in the doorbell systemd unit does not hide it.
- * - Requires a timing-safe shared `bindingToken` (read from a 0400/0600 non-symlink file)
- *   and exact `agentId` + `trialBundleHash` match on every `/status` and `/ring` request.
- * - Accepts ONLY the fixed single-line `[HYTHE RING]` format (never arbitrary prompts,
- *   never message bodies/previews) and emits ONLY `notifications/claude/channel` to stdout.
+ * Security & Lifecycle Guarantees:
+ * - N1 (Per-launch restricted-session lineage + mutual HMAC):
+ *   - Reads the supervisor-owned mode-0600 `bindingRecordFile`, verifies the local trial
+ *     bundle hash, verifies via Linux `/proc` that THIS process is an OS descendant of
+ *     `bindingRecord.sessionPid` (with matching kernel `sessionStartTimeTicks`), and
+ *     verifies `/proc/<sessionPid>/cmdline` carries all restricted flags and zero bypass/hook/plugin flags.
+ *   - Authenticates EVERY HTTP request AND signs EVERY HTTP response via mutual HMAC-SHA256
+ *     over a fresh caller nonce and raw body bytes using the ephemeral per-launch `sessionSecret`.
+ * - N2 (Strict MCP lifecycle + EOF/error revocation + backpressure):
+ *   - State machine: `uninitialized` -> `initializing` (on `initialize`) -> `ready`
+ *     (ONLY on `notifications/initialized` after `initialize`) -> `closed`.
+ *   - Revokes readiness and closes the Unix socket immediately on MCP stdin `end`/`close`/`error`
+ *     or stdout `close`/`error`.
+ *   - Handles stdout write errors and backpressure (`write() === false`) with a bounded drain
+ *     timeout, returning 502/504 (`uncertain: true`) so the doorbell marks `unclear` and never resends.
+ * - N3 (Instance-safe Unix socket ownership):
+ *   - Refuses to start if a live server already listens on `socketPath` (conservative connect probe).
+ *   - Unlinks a stale socket ONLY after `ECONNREFUSED` and owner-UID verification.
+ *   - Tracks `(dev, ino)` of its own created socket; `stop()` unlinks ONLY if `(dev, ino)` matches.
+ * - N4 (Server-constructed canonical fixed ring line):
+ *   - Builds the notification text strictly from validated `messageId`/`sender` plus immutable
+ *     server-side `READ_AND_REPLY_ONLY_LIMITS`; rejects any caller-supplied trailing text (`400`).
+ * - N5 (Malformed payload resilience):
+ *   - Validates non-null plain object shapes for all HTTP and MCP JSON inputs (`null`, arrays,
+ *     scalars, invalid types, malformed JSON) and returns bounded errors without crashing.
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
 import type { Readable, Writable } from 'node:stream';
-import { expandHomePath, readProtectedSecretFile } from './secrets.js';
+import { READ_AND_REPLY_ONLY_LIMITS } from './config.js';
+import {
+  computeChannelRequestHmac,
+  computeChannelResponseHmac,
+  isPlainObject,
+  readLaunchBindingRecord,
+  timingSafeHexEqual,
+  verifyProcessLineage,
+  verifyRestrictedSessionProcess,
+  type LaunchBindingRecord,
+} from './launch-binding.js';
+import { expandHomePath } from './secrets.js';
 import { loadAndVerifyTrialLaneBundle, TRIAL_CHANNEL_SERVER_NAME } from './trial-enforcement.js';
 import type { TrialBundlePaths } from './types.js';
 
-const FIXED_RING_LINE_RE =
-  /^\[HYTHE RING\] messageId=([A-Za-z0-9_.:-]+) from=([A-Za-z0-9_.:-]+) — read it on Hythe, reply on Hythe citing ([A-Za-z0-9_.:-]+)\. [^\r\n\x00-\x1f\x7f]+$/;
 const SAFE_TOKEN_RE = /^[A-Za-z0-9_.:-]+$/;
+const SAFE_NONCE_RE = /^[A-Za-z0-9_-]{16,128}$/;
+
+export type McpLifecycleState = 'uninitialized' | 'initializing' | 'ready' | 'closed';
 
 export interface ClaudeChannelServerOptions {
   agentId: string;
   socketPath: string;
-  bindingTokenFile: string;
+  bindingRecordFile: string;
   trialBundle: TrialBundlePaths;
   input?: Readable;
   output?: Writable;
-  /** Optional busy-state provider (for isolated tests simulating backpressure). */
+  /** Optional busy-state provider (for isolated tests simulating backpressure/busy). */
   isBusy?: () => boolean;
+  /** Bounded timeout in ms when waiting for stdout backpressure drain (default: 2000). */
+  writeTimeoutMs?: number;
 }
 
 export interface ChannelStatusPayload {
   agentId: string;
   serverName: string;
   protocol: 'claude/channel';
+  launchId: string;
+  sessionPid: number;
+  channelPid: number;
+  mcpState: McpLifecycleState;
   mcpInitialized: boolean;
   permissionRelayEnabled: false;
   toolsExposed: 0;
@@ -53,34 +83,79 @@ export interface ChannelStatusPayload {
   busy: boolean;
 }
 
-export function isValidFixedRingLine(line: string, expectedMessageId?: string, expectedSender?: string): boolean {
-  if (typeof line !== 'string' || line.length > 512) return false;
-  const m = FIXED_RING_LINE_RE.exec(line);
-  if (!m) return false;
-  const [, msgId, sender, citedId] = m;
-  if (msgId !== citedId) return false;
-  if (expectedMessageId && msgId !== expectedMessageId) return false;
-  if (expectedSender && sender !== expectedSender) return false;
-  return true;
+/**
+ * Builds the exact canonical fixed ring notification text on the server side (N4).
+ * Never accepts arbitrary caller-supplied limits or trailing prompts.
+ */
+export function buildCanonicalChannelRingLine(messageId: string, sender: string): string {
+  if (!SAFE_TOKEN_RE.test(messageId) || !SAFE_TOKEN_RE.test(sender)) {
+    throw new Error('Invalid messageId or sender token');
+  }
+  return `[HYTHE RING] messageId=${messageId} from=${sender} — read it on Hythe, reply on Hythe citing ${messageId}. ${READ_AND_REPLY_ONLY_LIMITS}`;
 }
 
-function timingSafeStringEqual(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
+export function isValidFixedRingLine(
+  line: string,
+  expectedMessageId?: string,
+  expectedSender?: string,
+): boolean {
+  if (typeof line !== 'string' || !expectedMessageId || !expectedSender) return false;
+  if (!SAFE_TOKEN_RE.test(expectedMessageId) || !SAFE_TOKEN_RE.test(expectedSender)) return false;
+  return line === buildCanonicalChannelRingLine(expectedMessageId, expectedSender);
+}
+
+/**
+ * Conservative Unix socket liveness probe (N3):
+ * - Returns `'live'` if a server accepts a connection on `socketPath`.
+ * - Returns `'stale'` ONLY on `ECONNREFUSED` or `ENOENT`.
+ * - Returns `'error'` on any unexpected error or timeout (caller MUST fail closed).
+ */
+async function probeUnixSocketLiveness(
+  socketPath: string,
+  timeoutMs: number = 400,
+): Promise<'live' | 'stale' | 'error'> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (result: 'live' | 'stale' | 'error') => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        sock.destroy();
+      } catch {
+        // ignore
+      }
+      resolve(result);
+    };
+
+    const sock = net.createConnection({ path: socketPath });
+    const timer = setTimeout(() => done('error'), timeoutMs);
+    timer.unref?.();
+
+    sock.once('connect', () => done('live'));
+    sock.once('error', (err: NodeJS.ErrnoException) => {
+      if (err.code === 'ECONNREFUSED' || err.code === 'ENOENT') {
+        done('stale');
+      } else {
+        done('error');
+      }
+    });
+  });
 }
 
 export class ClaudeChannelMcpServer {
   private readonly opts: ClaudeChannelServerOptions;
   private readonly input: Readable;
   private readonly output: Writable;
-  private bindingToken = '';
+  private readonly writeTimeoutMs: number;
+  private bindingRecord: LaunchBindingRecord | null = null;
   private trialBundleHash = '';
-  private mcpInitialized = false;
+  private mcpState: McpLifecycleState = 'uninitialized';
   private httpServer: http.Server | null = null;
+  private ownedSocketInode: { dev: number; ino: number } | null = null;
   private stdinBuffer = '';
   private started = false;
+  private stopping = false;
 
   constructor(opts: ClaudeChannelServerOptions) {
     if (!opts.agentId || !SAFE_TOKEN_RE.test(opts.agentId)) {
@@ -89,7 +164,7 @@ export class ClaudeChannelMcpServer {
     this.opts = {
       ...opts,
       socketPath: path.resolve(expandHomePath(opts.socketPath)),
-      bindingTokenFile: path.resolve(expandHomePath(opts.bindingTokenFile)),
+      bindingRecordFile: path.resolve(expandHomePath(opts.bindingRecordFile)),
       trialBundle: {
         settingsFile: path.resolve(expandHomePath(opts.trialBundle.settingsFile)),
         mcpConfigFile: path.resolve(expandHomePath(opts.trialBundle.mcpConfigFile)),
@@ -98,23 +173,25 @@ export class ClaudeChannelMcpServer {
     };
     this.input = opts.input ?? process.stdin;
     this.output = opts.output ?? process.stdout;
+    this.writeTimeoutMs = opts.writeTimeoutMs ?? 2_000;
   }
 
   public getBundleHash(): string {
     return this.trialBundleHash;
   }
 
+  public getMcpState(): McpLifecycleState {
+    return this.mcpState;
+  }
+
   public isMcpInitialized(): boolean {
-    return this.mcpInitialized;
+    return this.mcpState === 'ready';
   }
 
   public async start(): Promise<void> {
     if (this.started) return;
 
-    this.bindingToken = readProtectedSecretFile(
-      this.opts.bindingTokenFile,
-      'channel.bindingTokenFile',
-    );
+    // 1. Validate local restricted trial bundle (rejects hooks, plugins, bypass flags, extra MCPs).
     const bundleCheck = loadAndVerifyTrialLaneBundle(this.opts.trialBundle, this.opts.agentId);
     if (!bundleCheck.valid || !bundleCheck.bundleHash) {
       throw new Error(
@@ -123,68 +200,274 @@ export class ClaudeChannelMcpServer {
     }
     this.trialBundleHash = bundleCheck.bundleHash;
 
-    // Prepare owner-only (0700) parent directory for the Unix domain socket.
+    // 2. Read supervisor-owned per-launch binding record and verify OS process lineage (N1).
+    const recRes = readLaunchBindingRecord(this.opts.bindingRecordFile);
+    if (!recRes.ok) {
+      throw new Error(
+        `Refusing to start ${TRIAL_CHANNEL_SERVER_NAME}: ${recRes.reason} (${recRes.detail})`,
+      );
+    }
+    const record = recRes.record;
+    if (
+      record.agentId !== this.opts.agentId ||
+      record.trialBundleHash !== this.trialBundleHash ||
+      path.resolve(record.socketPath) !== this.opts.socketPath
+    ) {
+      throw new Error(
+        `Refusing to start ${TRIAL_CHANNEL_SERVER_NAME}: launch binding record does not match agentId/bundleHash/socketPath`,
+      );
+    }
+
+    // Verify THIS channel process is an actual OS descendant of the restricted session PID.
+    const lineage = verifyProcessLineage(
+      process.pid,
+      record.sessionPid,
+      record.sessionStartTimeTicks,
+    );
+    if (!lineage.ok) {
+      throw new Error(
+        `Refusing to start ${TRIAL_CHANNEL_SERVER_NAME}: parent lineage verification failed (${lineage.reason})`,
+      );
+    }
+
+    // Independently verify the parent session's live `/proc/<sessionPid>/cmdline` carries restricted flags.
+    const procCheck = verifyRestrictedSessionProcess(record);
+    if (!procCheck.ok) {
+      throw new Error(
+        `Refusing to start ${TRIAL_CHANNEL_SERVER_NAME}: restricted session check failed (${procCheck.reason}: ${procCheck.detail})`,
+      );
+    }
+    this.bindingRecord = record;
+
+    // 3. Prepare owner-only (0700) parent directory and conservatively guard existing socket (N3).
     const sockDir = path.dirname(this.opts.socketPath);
     fs.mkdirSync(sockDir, { recursive: true, mode: 0o700 });
     fs.chmodSync(sockDir, 0o700);
 
-    // Clean up any stale socket file left by an ungraceful exit (never remove non-sockets).
     if (fs.existsSync(this.opts.socketPath)) {
       const st = fs.lstatSync(this.opts.socketPath);
-      if (st.isSocket()) {
+      if (!st.isSocket()) {
+        throw new Error(
+          `Channel socket path exists and is not a Unix socket: ${this.opts.socketPath}`,
+        );
+      }
+      if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+        throw new Error(`Channel socket path is owned by another UID: ${this.opts.socketPath}`);
+      }
+      const liveness = await probeUnixSocketLiveness(this.opts.socketPath);
+      if (liveness === 'live') {
+        throw new Error(
+          `Refusing to replace live channel socket at ${this.opts.socketPath}`,
+        );
+      }
+      if (liveness === 'error') {
+        throw new Error(
+          `Refusing to unlink existing socket with indeterminate liveness at ${this.opts.socketPath}`,
+        );
+      }
+      // Confirmed stale (ECONNREFUSED) and owned by current UID -> safe to remove.
+      try {
         fs.unlinkSync(this.opts.socketPath);
-      } else {
-        throw new Error(`Channel socket path exists and is not a Unix socket: ${this.opts.socketPath}`);
+      } catch (err) {
+        const e = err as NodeJS.ErrnoException;
+        if (e.code !== 'ENOENT') throw err;
       }
     }
 
     this.httpServer = http.createServer((req, res) => {
-      this.handleSocketRequest(req, res);
+      try {
+        this.handleSocketRequest(req, res);
+      } catch {
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'internal_error' }));
+        }
+      }
     });
+
+    // Bind to a short unique temp socket in the 0700 directory, chmod 0600 BEFORE publication,
+    // and publish atomically via `linkSync` (`EEXIST`-safe, never overwrites a live socket,
+    // and prevents libuv's `uv_pipe_close` from unlinking a replacement socket on old-instance stop).
+    const bindTempPath = path.join(
+      sockDir,
+      `.${crypto.randomBytes(4).toString('hex')}.s`,
+    );
 
     await new Promise<void>((resolve, reject) => {
       const srv = this.httpServer!;
       srv.once('error', reject);
-      srv.listen(this.opts.socketPath, () => {
+      srv.listen(bindTempPath, () => {
         srv.removeListener('error', reject);
         resolve();
       });
     });
 
-    // Lock socket permissions to owner-only (0600).
-    fs.chmodSync(this.opts.socketPath, 0o600);
+    try {
+      fs.chmodSync(bindTempPath, 0o600);
+      fs.linkSync(bindTempPath, this.opts.socketPath);
+      fs.unlinkSync(bindTempPath);
+    } catch (err) {
+      await new Promise<void>((resolve) => this.httpServer?.close(() => resolve()));
+      this.httpServer = null;
+      try {
+        if (fs.existsSync(bindTempPath)) fs.unlinkSync(bindTempPath);
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
 
+    const createdStat = fs.lstatSync(this.opts.socketPath);
+    this.ownedSocketInode = { dev: createdStat.dev, ino: createdStat.ino };
+
+    // 4. Bind MCP stdio transport + EOF/close/error revocation handlers (N2).
     this.input.setEncoding('utf8');
-    this.input.on('data', (chunk: string) => {
-      this.onStdioData(chunk);
-    });
+    this.input.on('data', this.onInputData);
+    this.input.once('end', this.onTransportClosed);
+    this.input.once('close', this.onTransportClosed);
+    this.input.on('error', this.onTransportClosed);
+    this.output.once('close', this.onTransportClosed);
+    this.output.on('error', this.onTransportClosed);
 
     this.started = true;
   }
 
+  private readonly onInputData = (chunk: string): void => {
+    this.onStdioData(chunk);
+  };
+
+  private readonly onTransportClosed = (): void => {
+    this.mcpState = 'closed';
+    if (!this.stopping) {
+      void this.stop();
+    }
+  };
+
   public async stop(): Promise<void> {
+    if (this.stopping) return;
+    this.stopping = true;
     this.started = false;
-    this.mcpInitialized = false;
+    this.mcpState = 'closed';
+
+    this.input.removeListener('data', this.onInputData);
+    this.input.removeListener('end', this.onTransportClosed);
+    this.input.removeListener('close', this.onTransportClosed);
+    this.input.removeListener('error', this.onTransportClosed);
+    this.output.removeListener('close', this.onTransportClosed);
+    this.output.removeListener('error', this.onTransportClosed);
+
     if (this.httpServer) {
       const srv = this.httpServer;
       this.httpServer = null;
+      // N3: Because `httpServer` bound to an unlinked temp name before atomic `linkSync` to
+      // `socketPath`, libuv's `uv_pipe_close` never unlinks `socketPath`; ONLY our inode-checked
+      // unlink below can remove it.
       await new Promise<void>((resolve) => srv.close(() => resolve()));
     }
-    try {
-      if (fs.existsSync(this.opts.socketPath) && fs.lstatSync(this.opts.socketPath).isSocket()) {
-        fs.unlinkSync(this.opts.socketPath);
+
+    // N3: Unlink ONLY if the pathname STILL refers to the exact socket inode created by THIS instance.
+    if (this.ownedSocketInode) {
+      const owned = this.ownedSocketInode;
+      this.ownedSocketInode = null;
+      try {
+        const st = fs.lstatSync(this.opts.socketPath);
+        if (st.isSocket() && st.dev === owned.dev && st.ino === owned.ino) {
+          fs.unlinkSync(this.opts.socketPath);
+        }
+      } catch {
+        // already gone or replaced
       }
-    } catch {
-      // ignore cleanup error
     }
+    this.stopping = false;
   }
 
-  private writeMcpMessage(msg: Record<string, unknown>): void {
-    this.output.write(JSON.stringify(msg) + '\n');
+  /**
+   * Bounded, backpressure-aware MCP stdout writer (N2).
+   * Resolves `{ ok: true }` when flushed or `{ ok: false, reason }` on error/close/timeout.
+   */
+  private writeMcpFrame(msg: Record<string, unknown>): Promise<{ ok: boolean; reason?: string }> {
+    if (this.output.destroyed || !this.output.writable) {
+      this.mcpState = 'closed';
+      return Promise.resolve({ ok: false, reason: 'mcp_output_closed' });
+    }
+
+    const serialized = JSON.stringify(msg) + '\n';
+    return new Promise((resolve) => {
+      let settled = false;
+      let writeCbDone = false;
+      let needsDrain = false;
+      let drained = false;
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        this.output.removeListener('drain', onDrain);
+        this.output.removeListener('error', onErr);
+        this.output.removeListener('close', onClose);
+      };
+
+      const finish = (res: { ok: boolean; reason?: string }) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(res);
+      };
+
+      const checkComplete = () => {
+        if (writeCbDone && (!needsDrain || drained)) {
+          finish({ ok: true });
+        }
+      };
+
+      const onDrain = () => {
+        drained = true;
+        checkComplete();
+      };
+      const onErr = () => {
+        this.mcpState = 'closed';
+        finish({ ok: false, reason: 'mcp_output_write_error' });
+      };
+      const onClose = () => {
+        this.mcpState = 'closed';
+        finish({ ok: false, reason: 'mcp_output_closed' });
+      };
+
+      const timer = setTimeout(() => {
+        finish({ ok: false, reason: 'mcp_output_backpressure_timeout' });
+      }, this.writeTimeoutMs);
+      timer.unref?.();
+
+      this.output.once('error', onErr);
+      this.output.once('close', onClose);
+
+      try {
+        const ok = this.output.write(serialized, 'utf8', (err?: Error | null) => {
+          if (err) {
+            this.mcpState = 'closed';
+            finish({ ok: false, reason: 'mcp_output_write_error' });
+            return;
+          }
+          writeCbDone = true;
+          checkComplete();
+        });
+        if (!ok) {
+          needsDrain = true;
+          this.output.once('drain', onDrain);
+        }
+      } catch {
+        this.mcpState = 'closed';
+        finish({ ok: false, reason: 'mcp_output_write_error' });
+      }
+    });
   }
 
   private onStdioData(chunk: string): void {
+    if (this.mcpState === 'closed') return;
     this.stdinBuffer += chunk;
+    // Bound line buffer against malformed unbounded lines without newlines (N5).
+    if (this.stdinBuffer.length > 65_536) {
+      this.stdinBuffer = '';
+      return;
+    }
     let idx: number;
     while ((idx = this.stdinBuffer.indexOf('\n')) !== -1) {
       const line = this.stdinBuffer.slice(0, idx).trim();
@@ -195,26 +478,76 @@ export class ClaudeChannelMcpServer {
   }
 
   private handleMcpLine(rawLine: string): void {
-    let msg: Record<string, unknown>;
+    let parsed: unknown;
     try {
-      msg = JSON.parse(rawLine) as Record<string, unknown>;
+      parsed = JSON.parse(rawLine);
     } catch {
+      void this.writeMcpFrame({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32700, message: 'Parse error' },
+      });
       return;
     }
 
-    const id = msg.id;
-    const method = typeof msg.method === 'string' ? msg.method : '';
+    // N5: Strictly reject null, arrays (batch), and scalars without throwing.
+    if (!isPlainObject(parsed)) {
+      void this.writeMcpFrame({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Invalid Request: expected JSON object' },
+      });
+      return;
+    }
 
+    const rawId = parsed.id;
+    const validId =
+      typeof rawId === 'string' || typeof rawId === 'number' ? rawId : undefined;
+    const method = parsed.method;
+
+    if (parsed.jsonrpc !== '2.0' || typeof method !== 'string' || !method) {
+      if (validId !== undefined) {
+        void this.writeMcpFrame({
+          jsonrpc: '2.0',
+          id: validId,
+          error: { code: -32600, message: 'Invalid Request' },
+        });
+      }
+      return;
+    }
+
+    if (parsed.params !== undefined && !isPlainObject(parsed.params)) {
+      if (validId !== undefined) {
+        void this.writeMcpFrame({
+          jsonrpc: '2.0',
+          id: validId,
+          error: { code: -32602, message: 'Invalid params: expected object' },
+        });
+      }
+      return;
+    }
+    const params = (parsed.params ?? {}) as Record<string, unknown>;
+
+    // N2: Strict MCP lifecycle state machine
     if (method === 'initialize') {
-      const params = (msg.params && typeof msg.params === 'object'
-        ? msg.params
-        : {}) as Record<string, unknown>;
+      if (validId === undefined) {
+        return;
+      }
+      if (this.mcpState !== 'uninitialized') {
+        void this.writeMcpFrame({
+          jsonrpc: '2.0',
+          id: validId,
+          error: { code: -32600, message: `Already initialized (state=${this.mcpState})` },
+        });
+        return;
+      }
       const protocolVersion =
         typeof params.protocolVersion === 'string' ? params.protocolVersion : '2025-03-26';
-      this.mcpInitialized = true;
-      this.writeMcpMessage({
+      // Stay in `initializing` until client sends `notifications/initialized`!
+      this.mcpState = 'initializing';
+      void this.writeMcpFrame({
         jsonrpc: '2.0',
-        id,
+        id: validId,
         result: {
           protocolVersion,
           capabilities: {
@@ -235,139 +568,255 @@ export class ClaudeChannelMcpServer {
     }
 
     if (method === 'notifications/initialized') {
-      this.mcpInitialized = true;
+      // ONLY transition to `ready` if `initialize` already succeeded!
+      if (this.mcpState === 'initializing') {
+        this.mcpState = 'ready';
+      }
       return;
     }
 
-    if (method === 'ping' && id !== undefined) {
-      this.writeMcpMessage({ jsonrpc: '2.0', id, result: {} });
+    if (method === 'ping' && validId !== undefined) {
+      void this.writeMcpFrame({ jsonrpc: '2.0', id: validId, result: {} });
       return;
     }
 
-    if (method === 'tools/list' && id !== undefined) {
-      // Zero tools exposed — this channel is strictly push-only, never a tool or permission bridge.
-      this.writeMcpMessage({ jsonrpc: '2.0', id, result: { tools: [] } });
+    if (method === 'tools/list' && validId !== undefined) {
+      if (this.mcpState !== 'ready' && this.mcpState !== 'initializing') {
+        void this.writeMcpFrame({
+          jsonrpc: '2.0',
+          id: validId,
+          error: { code: -32002, message: 'Server not initialized' },
+        });
+        return;
+      }
+      // Zero tools exposed — strictly push-only channel, never a tool or permission bridge.
+      void this.writeMcpFrame({ jsonrpc: '2.0', id: validId, result: { tools: [] } });
       return;
     }
 
-    if (id !== undefined) {
-      this.writeMcpMessage({
+    if (validId !== undefined) {
+      void this.writeMcpFrame({
         jsonrpc: '2.0',
-        id,
-        error: { code: -32601, message: `Method not supported by ${TRIAL_CHANNEL_SERVER_NAME}: ${method}` },
+        id: validId,
+        error: {
+          code: -32601,
+          message: `Method not supported by ${TRIAL_CHANNEL_SERVER_NAME}: ${method}`,
+        },
       });
     }
   }
 
+  private sendSignedJson(
+    res: http.ServerResponse,
+    statusCode: number,
+    nonce: string | null,
+    payload: Record<string, unknown>,
+  ): void {
+    const raw = JSON.stringify(payload);
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (nonce && this.bindingRecord) {
+      headers['x-hythe-channel-response-auth'] = computeChannelResponseHmac(
+        this.bindingRecord.sessionSecret,
+        nonce,
+        statusCode,
+        raw,
+      );
+    }
+    res.writeHead(statusCode, headers);
+    res.end(raw);
+  }
+
   private handleSocketRequest(req: http.IncomingMessage, res: http.ServerResponse): void {
-    const tokenHeader = req.headers['x-hythe-channel-token'];
-    if (typeof tokenHeader !== 'string' || !timingSafeStringEqual(tokenHeader, this.bindingToken)) {
+    const record = this.bindingRecord;
+    if (!record) {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'channel_not_bound' }));
+      return;
+    }
+
+    const nonceHeader = req.headers['x-hythe-channel-nonce'];
+    const authHeader = req.headers['x-hythe-channel-auth'];
+    if (
+      typeof nonceHeader !== 'string' ||
+      !SAFE_NONCE_RE.test(nonceHeader) ||
+      typeof authHeader !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(authHeader)
+    ) {
       res.writeHead(401, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'unauthorized_binding_token' }));
+      res.end(JSON.stringify({ error: 'missing_or_invalid_channel_auth_headers' }));
       return;
     }
 
-    if (req.method === 'GET' && req.url === '/status') {
-      const payload: ChannelStatusPayload = {
-        agentId: this.opts.agentId,
-        serverName: TRIAL_CHANNEL_SERVER_NAME,
-        protocol: 'claude/channel',
-        mcpInitialized: this.mcpInitialized,
-        permissionRelayEnabled: false,
-        toolsExposed: 0,
-        trialBundleHash: this.trialBundleHash,
-        busy: Boolean(this.opts.isBusy?.()),
-      };
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(payload));
+    const method = req.method ?? '';
+    const urlPath = req.url ?? '';
+
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let aborted = false;
+
+    req.on('data', (c: Buffer) => {
+      totalBytes += c.length;
+      if (totalBytes <= 4096) {
+        chunks.push(c);
+      } else {
+        aborted = true;
+      }
+    });
+
+    req.on('end', () => {
+      if (aborted || totalBytes > 4096) {
+        this.sendSignedJson(res, 413, nonceHeader, { error: 'payload_too_large' });
+        return;
+      }
+
+      const rawBody = Buffer.concat(chunks).toString('utf8');
+      const expectedReqHmac = computeChannelRequestHmac(
+        record.sessionSecret,
+        method,
+        urlPath,
+        nonceHeader,
+        rawBody,
+      );
+      if (!timingSafeHexEqual(authHeader, expectedReqHmac)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'unauthorized_channel_hmac' }));
+        return;
+      }
+
+      if (method === 'GET' && urlPath === '/status') {
+        const payload: ChannelStatusPayload = {
+          agentId: this.opts.agentId,
+          serverName: TRIAL_CHANNEL_SERVER_NAME,
+          protocol: 'claude/channel',
+          launchId: record.launchId,
+          sessionPid: record.sessionPid,
+          channelPid: process.pid,
+          mcpState: this.mcpState,
+          mcpInitialized: this.mcpState === 'ready',
+          permissionRelayEnabled: false,
+          toolsExposed: 0,
+          trialBundleHash: this.trialBundleHash,
+          busy: Boolean(this.opts.isBusy?.()),
+        };
+        this.sendSignedJson(res, 200, nonceHeader, payload as unknown as Record<string, unknown>);
+        return;
+      }
+
+      if (method === 'POST' && urlPath === '/ring') {
+        void this.handleRingPost(rawBody, nonceHeader, record, res);
+        return;
+      }
+
+      this.sendSignedJson(res, 404, nonceHeader, { error: 'not_found' });
+    });
+  }
+
+  private async handleRingPost(
+    rawBody: string,
+    nonce: string,
+    record: LaunchBindingRecord,
+    res: http.ServerResponse,
+  ): Promise<void> {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawBody);
+    } catch {
+      this.sendSignedJson(res, 400, nonce, { error: 'invalid_json' });
       return;
     }
 
-    if (req.method === 'POST' && req.url === '/ring') {
-      const chunks: Buffer[] = [];
-      let totalBytes = 0;
-      req.on('data', (c: Buffer) => {
-        totalBytes += c.length;
-        if (totalBytes <= 4096) {
-          chunks.push(c);
-        }
+    // N5: Strictly require a non-null plain JSON object (rejects null, arrays, scalars).
+    if (!isPlainObject(parsed)) {
+      this.sendSignedJson(res, 400, nonce, { error: 'invalid_json_object' });
+      return;
+    }
+
+    if (
+      typeof parsed.agentId !== 'string' ||
+      typeof parsed.launchId !== 'string' ||
+      typeof parsed.tenantId !== 'string' ||
+      typeof parsed.messageId !== 'string' ||
+      typeof parsed.sender !== 'string' ||
+      typeof parsed.trialBundleHash !== 'string'
+    ) {
+      this.sendSignedJson(res, 400, nonce, { error: 'invalid_field_types' });
+      return;
+    }
+
+    const { agentId, launchId, tenantId, messageId, sender, trialBundleHash: expectedHash } = parsed;
+
+    if (agentId !== this.opts.agentId || launchId !== record.launchId) {
+      this.sendSignedJson(res, 403, nonce, { error: 'agent_or_launch_id_mismatch' });
+      return;
+    }
+    if (!expectedHash || !timingSafeHexEqual(expectedHash, this.trialBundleHash)) {
+      this.sendSignedJson(res, 403, nonce, { error: 'trial_bundle_hash_mismatch' });
+      return;
+    }
+    if (
+      !SAFE_TOKEN_RE.test(tenantId) ||
+      !SAFE_TOKEN_RE.test(messageId) ||
+      !SAFE_TOKEN_RE.test(sender)
+    ) {
+      this.sendSignedJson(res, 400, nonce, { error: 'invalid_metadata_tokens' });
+      return;
+    }
+
+    // N4: Build the canonical fixed ring line server-side; if caller passed `line`, it MUST
+    // match byte-for-byte with ZERO arbitrary trailing text allowed!
+    const canonicalLine = buildCanonicalChannelRingLine(messageId, sender);
+    if (parsed.line !== undefined) {
+      if (typeof parsed.line !== 'string' || parsed.line !== canonicalLine) {
+        this.sendSignedJson(res, 400, nonce, { error: 'ring_line_mismatch_canonical' });
+        return;
+      }
+    }
+
+    // N2: Only deliver when MCP lifecycle state is strictly `ready`.
+    if (this.mcpState !== 'ready') {
+      this.sendSignedJson(res, 503, nonce, {
+        error: 'mcp_session_not_ready',
+        mcpState: this.mcpState,
       });
-      req.on('end', () => {
-        if (totalBytes > 4096) {
-          res.writeHead(413, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'payload_too_large' }));
-          return;
-        }
-        let body: Record<string, unknown>;
-        try {
-          body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
-        } catch {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'invalid_json' }));
-          return;
-        }
-
-        const agentId = typeof body.agentId === 'string' ? body.agentId : '';
-        const tenantId = typeof body.tenantId === 'string' ? body.tenantId : '';
-        const messageId = typeof body.messageId === 'string' ? body.messageId : '';
-        const sender = typeof body.sender === 'string' ? body.sender : '';
-        const line = typeof body.line === 'string' ? body.line : '';
-        const expectedHash = typeof body.trialBundleHash === 'string' ? body.trialBundleHash : '';
-
-        if (agentId !== this.opts.agentId) {
-          res.writeHead(403, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'agent_id_mismatch' }));
-          return;
-        }
-        if (!expectedHash || !timingSafeStringEqual(expectedHash, this.trialBundleHash)) {
-          res.writeHead(403, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'trial_bundle_hash_mismatch' }));
-          return;
-        }
-        if (!SAFE_TOKEN_RE.test(tenantId) || !SAFE_TOKEN_RE.test(messageId) || !SAFE_TOKEN_RE.test(sender)) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'invalid_metadata_tokens' }));
-          return;
-        }
-        if (!isValidFixedRingLine(line, messageId, sender)) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'invalid_fixed_ring_line' }));
-          return;
-        }
-        if (!this.mcpInitialized) {
-          res.writeHead(503, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'mcp_session_not_initialized' }));
-          return;
-        }
-        if (this.opts.isBusy?.()) {
-          res.writeHead(409, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'channel_busy' }));
-          return;
-        }
-
-        // Push ONLY the fixed ring line via MCP `notifications/claude/channel`.
-        this.writeMcpMessage({
-          jsonrpc: '2.0',
-          method: 'notifications/claude/channel',
-          params: {
-            content: line,
-            meta: {
-              message_id: messageId,
-              sender,
-              lane_id: this.opts.agentId,
-              tenant_id: tenantId,
-            },
-          },
-        });
-
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ delivered: true, protocol: 'claude/channel' }));
-      });
+      return;
+    }
+    if (this.opts.isBusy?.()) {
+      this.sendSignedJson(res, 409, nonce, { error: 'channel_busy' });
       return;
     }
 
-    res.writeHead(404, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: 'not_found' }));
+    // N2: Write notification conservatively with backpressure/error tracking.
+    const writeRes = await this.writeMcpFrame({
+      jsonrpc: '2.0',
+      method: 'notifications/claude/channel',
+      params: {
+        content: canonicalLine,
+        meta: {
+          message_id: messageId,
+          sender,
+          lane_id: this.opts.agentId,
+          tenant_id: tenantId,
+        },
+      },
+    });
+
+    if (!writeRes.ok) {
+      const code = writeRes.reason === 'mcp_output_backpressure_timeout' ? 504 : 502;
+      this.sendSignedJson(res, code, nonce, {
+        error: writeRes.reason ?? 'mcp_output_write_failed',
+        uncertain: true,
+      });
+      if (this.getMcpState() === 'closed' && !this.stopping) {
+        void this.stop();
+      }
+      return;
+    }
+
+    this.sendSignedJson(res, 200, nonce, {
+      delivered: true,
+      protocol: 'claude/channel',
+      launchId: record.launchId,
+    });
   }
 }
 
@@ -385,10 +834,10 @@ async function runCli(): Promise<void> {
   const argv = process.argv.slice(2);
   const agentId = parseArg(argv, '--agent-id', 'HYTHE_CHANNEL_AGENT_ID');
   const socketPath = parseArg(argv, '--socket', 'HYTHE_CHANNEL_SOCKET');
-  const bindingTokenFile = parseArg(
+  const bindingRecordFile = parseArg(
     argv,
-    '--binding-token-file',
-    'HYTHE_CHANNEL_BINDING_TOKEN_FILE',
+    '--binding-record-file',
+    'HYTHE_CHANNEL_BINDING_RECORD_FILE',
   );
   const settingsFile = parseArg(argv, '--settings-file', 'HYTHE_CHANNEL_SETTINGS_FILE');
   const mcpConfigFile = parseArg(argv, '--mcp-config-file', 'HYTHE_CHANNEL_MCP_CONFIG_FILE');
@@ -398,11 +847,20 @@ async function runCli(): Promise<void> {
     'HYTHE_CHANNEL_LAUNCH_SCRIPT_FILE',
   );
 
+  const busyFlagFile = process.env.HYTHE_CHANNEL_BUSY_FILE || '';
+  const writeTimeoutRaw = process.env.HYTHE_CHANNEL_WRITE_TIMEOUT_MS;
+  const writeTimeoutMs =
+    writeTimeoutRaw && Number.isFinite(Number(writeTimeoutRaw))
+      ? Math.max(50, Number(writeTimeoutRaw))
+      : undefined;
+
   const server = new ClaudeChannelMcpServer({
     agentId,
     socketPath,
-    bindingTokenFile,
+    bindingRecordFile,
     trialBundle: { settingsFile, mcpConfigFile, launchScriptFile },
+    isBusy: busyFlagFile ? () => fs.existsSync(busyFlagFile) : undefined,
+    writeTimeoutMs,
   });
 
   const shutdown = async () => {
@@ -415,7 +873,6 @@ async function runCli(): Promise<void> {
   await server.start();
 }
 
-// Run CLI only when executed directly.
 const isDirectExec =
   typeof process.argv[1] === 'string' &&
   (process.argv[1].endsWith('claude-channel-server.js') ||
