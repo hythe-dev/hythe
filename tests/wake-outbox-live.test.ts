@@ -117,9 +117,18 @@ describe('default-off Platform live draft with synthetic local receivers only', 
     expect(() => wakeConfigFromEnvironment({ HYTHE_WAKE_MODE: 'live', HYTHE_WAKE_TEST_ENDPOINT: endpoint,
       HYTHE_WAKE_TEST_SECRET: REQUEST_SECRET, HYTHE_WAKE_TEST_SENDERS: SENDER, HYTHE_WAKE_TEST_TARGETS: 'platform' })).toThrow();
     for (const change of [{ receiptSecret: REQUEST_SECRET }, { receiptSecret: 'short' }, { secret: 'short' },
-      { targets: ['txgrok'] }, { targets: ['platform', 'txgrok'] }, { senders: ['grok'] },
-      { senders: [SENDER, 'codex-hythe'] }, { recipients: ['other'] }]) {
+      { targets: ['txgrok'] }, { targets: ['platform', 'txgrok'] }, { senders: [] }, { senders: ['grok'] },
+      { senders: [SENDER, 'grok'] }, { senders: ['bad sender'] }, { recipients: ['other'] }]) {
       expect(() => validateWakeConfig({ ...config(), ...change })).toThrow();
+    }
+    const multiSenders = ['claude-desktop-ws01', 'codex-hythe', 'claude-hythe', 'agy-hythe'];
+    expect(() => validateWakeConfig({ ...config(), senders: multiSenders })).not.toThrow();
+    expect(wakeConfigFromEnvironment({
+      ...env,
+      HYTHE_WAKE_LIVE_SENDERS: 'claude-desktop-ws01, codex-hythe, claude-hythe, agy-hythe, codex-hythe',
+    })).toEqual({ ...config(), senders: multiSenders });
+    for (const badSenders of ['', '   ', ',,,', 'grok', `${SENDER},grok`]) {
+      expect(() => wakeConfigFromEnvironment({ ...env, HYTHE_WAKE_LIVE_SENDERS: badSenders })).toThrow();
     }
     expect(() => liveEndpoint('http://hythe-wake-n8n:5678/webhook/hythe-wake-platform')).not.toThrow();
     for (const url of ['http://example.com:5678/webhook/hythe-wake-platform', 'http://10.0.0.1:5678/hook',
@@ -143,6 +152,72 @@ describe('default-off Platform live draft with synthetic local receivers only', 
     expect(Object.keys(pointer)).toHaveLength(10);
     for (const value of [CONTENT, REQUEST_SECRET, RECEIPT_SECRET]) expect(row(m).payload).not.toContain(value);
     expect(() => verifyTestWake(bodies[0], signWakeBody(bodies[0], REQUEST_SECRET), pointer.idempotencyKey, REQUEST_SECRET)).toThrow();
+  });
+
+  it('supports multi-sender HYTHE_WAKE_LIVE_SENDERS while rejecting unlisted, non-credential, non-grok, and self-ring sends', async () => {
+    const allowedSenders = ['claude-desktop-ws01', 'codex-hythe', 'claude-hythe', 'agy-hythe'];
+    const m = manager({ senders: allowedSenders });
+    const ctxFor = (agentId: string): RequestContext => ({
+      ...DEFAULT_REQUEST_CONTEXT,
+      agentCredentialPresented: true,
+      agentPrincipal: { agentId, credentialId: `cred-${agentId}`, scopes: ['message:send'], enforcementState: 'staged' },
+    });
+
+    // Negative controls: unlisted sender, non-credential attribution, non-grok recipient, self-ring
+    await m.storeMessage('unlisted-lane', 'grok', CONTENT, 'task', 'high', undefined, 'default', ctxFor('unlisted-lane'), [], 'platform');
+    await m.storeMessage('codex-hythe', 'grok', CONTENT, 'task', 'high', undefined, 'default', { ...DEFAULT_REQUEST_CONTEXT }, [], 'platform');
+    await m.storeMessage('codex-hythe', 'claude-hythe', CONTENT, 'task', 'high', undefined, 'default', ctxFor('codex-hythe'), [], 'platform');
+    await m.storeMessage('grok', 'grok', CONTENT, 'task', 'high', undefined, 'default', ctxFor('grok'), [], 'platform');
+    expect(m.getDb().prepare('SELECT * FROM wake_outbox').all()).toHaveLength(0);
+    expect(m.getDb().prepare('SELECT count(*) AS n FROM ai_messages').get()).toEqual({ n: 4 });
+
+    // Pointer validator also refuses self-ring (from === to) and non-platform live target
+    const validId = '11111111-2222-4333-8444-555555555555';
+    const nowIso = new Date().toISOString();
+    expect(() => validateWakePointer({
+      kind: 'hythe-mail', mode: 'live', wakeTarget: 'platform', to: 'grok',
+      messageId: validId, from: 'grok', messageType: 'task', priority: 'high',
+      sentAt: nowIso, idempotencyKey: `hythe:${validId}`,
+    })).toThrow();
+    expect(() => validateWakePointer({
+      kind: 'hythe-mail', mode: 'live', wakeTarget: 'txgrok', to: 'grok',
+      messageId: validId, from: 'codex-hythe', messageType: 'task', priority: 'high',
+      sentAt: nowIso, idempotencyKey: `hythe:${validId}`,
+    })).toThrow();
+    expect(() => validateWakePointer({
+      kind: 'hythe-mail', mode: 'live', wakeTarget: 'platform', to: 'grok',
+      messageId: validId, from: 'codex-hythe', messageType: 'task', priority: 'high',
+      sentAt: nowIso, idempotencyKey: `hythe:${validId}`,
+    })).not.toThrow();
+
+    // Positive controls: all 4 allowed senders enqueue & deliver pointer-only signed webhooks
+    const w = worker(m);
+    const ids: Array<{ sender: string; id: string }> = [];
+    for (const sender of allowedSenders) {
+      const id = await m.storeMessage(sender, 'grok', CONTENT, 'task', 'high', undefined, 'default', ctxFor(sender), [], 'platform');
+      ids.push({ sender, id });
+    }
+    for (let i = 0; i < allowedSenders.length; i++) {
+      await w.runOnce(Date.now() + 10);
+    }
+    expect(bodies).toHaveLength(allowedSenders.length);
+    const deliveredPointers = bodies.map(b => JSON.parse(b.toString()));
+    for (const { sender, id } of ids) {
+      const outboxRow = m.getDb().prepare('SELECT status,attempts,payload FROM wake_outbox WHERE message_id=?').get(id) as any;
+      expect(outboxRow).toMatchObject({ status: 'delivered', attempts: 1 });
+      expect(outboxRow.payload).not.toContain(CONTENT);
+      const ptr = deliveredPointers.find(p => p.messageId === id);
+      expect(ptr).toMatchObject({
+        kind: 'hythe-mail',
+        mode: 'live',
+        wakeTarget: 'platform',
+        to: 'grok',
+        from: sender,
+        messageId: id,
+        idempotencyKey: `hythe:${id}`,
+      });
+      expect(Object.keys(ptr)).toHaveLength(10);
+    }
   });
 
   it.each([

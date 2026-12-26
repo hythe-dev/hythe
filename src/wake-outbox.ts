@@ -72,7 +72,7 @@ export function validateWakeConfig(config: WakeConfig): void {
       config.recipients[0] !== 'grok' || config.targets.length !== 1 || !['txgrok', 'platform'].includes(config.targets[0]) || !config.senders.length ||
       !config.senders.every(id => ID.test(id))) throw new Error('Invalid wake configuration');
   if (config.mode === 'live' && (config.receiptSecret.length < 32 || config.receiptSecret === config.secret ||
-      config.targets[0] !== 'platform' || config.senders.length !== 1 || config.senders[0] !== 'claude-desktop-ws01')) {
+      config.targets[0] !== 'platform' || config.senders.includes('grok'))) {
     throw new Error('Invalid Platform pilot configuration');
   }
 }
@@ -85,7 +85,7 @@ export function wakeConfigFromEnvironment(env: NodeJS.ProcessEnv = process.env):
     endpoint: env[prefix + 'ENDPOINT'] || '', secret: env[prefix + 'SECRET'] || '',
     tenantId: env[prefix + 'TENANT'] || 'default', recipients: ['grok'],
     targets: (env[prefix + 'TARGETS'] ?? (env.HYTHE_WAKE_MODE === 'test' ? 'txgrok' : '')).split(',').filter(Boolean),
-    senders: (env[prefix + 'SENDERS'] || '').split(',').filter(Boolean),
+    senders: Array.from(new Set((env[prefix + 'SENDERS'] || '').split(',').map(s => s.trim()).filter(Boolean))),
   };
   const config: WakeConfig = env.HYTHE_WAKE_MODE === 'live'
     ? { ...channel, mode: 'live', receiptSecret: env.HYTHE_WAKE_LIVE_RECEIPT_SECRET || '' }
@@ -104,9 +104,9 @@ export function validateWakePointer(value: unknown, now = Date.now()): WakePoint
   if (!p || typeof p !== 'object' || Object.keys(p).length !== keys.length ||
       !keys.every(k => Object.prototype.hasOwnProperty.call(p, k)) ||
       p.kind !== 'hythe-mail' || !['test', 'live'].includes(p.mode) || !['txgrok', 'platform'].includes(p.wakeTarget) || p.to !== 'grok' ||
-      (p.mode === 'live' && (p.wakeTarget !== 'platform' || p.from !== 'claude-desktop-ws01')) ||
+      (p.mode === 'live' && p.wakeTarget !== 'platform') ||
       typeof p.messageId !== 'string' || !UUID.test(p.messageId) ||
-      typeof p.from !== 'string' || !ID.test(p.from) ||
+      typeof p.from !== 'string' || !ID.test(p.from) || p.from === p.to ||
       !['direct', 'info', 'task', 'query', 'response', 'collaboration'].includes(p.messageType) ||
       !['low', 'normal', 'high', 'urgent'].includes(p.priority) ||
       p.idempotencyKey !== `hythe:${p.messageId}` || typeof p.sentAt !== 'string' ||
@@ -198,6 +198,7 @@ export class WakeOutbox {
         const principal = context?.agentPrincipal;
         if (!m || !principal || principal.agentId !== m.from_agent ||
             !principal.scopes.includes('message:send') || !config.senders.includes(m.from_agent) ||
+            m.from_agent === m.to_agent ||
             !config.recipients.includes(m.to_agent) || m.to_agent !== 'grok' ||
             context?.tenantId !== m.tenant_id || m.tenant_id !== config.tenantId) return;
         if (!this.registered(config.endpoint, m.tenant_id)) {
